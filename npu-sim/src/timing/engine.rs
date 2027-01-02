@@ -8,6 +8,7 @@ use super::unit::{
     LANES, LANE_COMPUTE, LANE_LOAD, SLOTS, UNITS,
 };
 use super::Branches;
+use npu_tinyc::asm::{self, module_programs, Module};
 use npu_tinyc::axmodel::{core_programs, count_buffers, find_core_streams, has_link_programs};
 use npu_tinyc::isa::{AddType, Decoded, EuId, Inst, SyncOp};
 use npu_tinyc::regs::{conv_core, unit};
@@ -330,7 +331,7 @@ struct Engine<'a> {
 /// Predict the time of an `.axmodel` kernel. All optional parts run, and each `until` segment
 /// runs `Costs::until_passes` times.
 pub fn simulate(axmodel: &[u8], costs: &Costs) -> Result<Report, String> {
-    run_once(read_programs(axmodel, None)?, costs)
+    run_once(&read_programs(axmodel, None)?, costs)
 }
 
 /// As `simulate`, for each number in `passes` in place of `Costs::until_passes`. The work before
@@ -340,25 +341,64 @@ pub fn simulate_passes(
     costs: &Costs,
     passes: &[f64],
 ) -> Result<Vec<Report>, String> {
-    run(read_programs(axmodel, None)?, costs, passes)
+    run(&read_programs(axmodel, None)?, costs, passes)
 }
 
 /// Predict the time of a run of an `.axmodel` kernel that took these branches.
 pub fn simulate_path(axmodel: &[u8], costs: &Costs, branches: &Branches) -> Result<Report, String> {
-    run_once(read_programs(axmodel, Some(branches))?, costs)
+    run_once(&read_programs(axmodel, Some(branches))?, costs)
 }
 
 /// What the timing model uses of a kernel.
 #[derive(Clone, Debug)]
-struct Programs {
+pub struct Programs {
     cores: Vec<Vec<Source>>,
     /// Buffers that the runtime gives to the kernel.
     buffers: usize,
 }
 
+impl Programs {
+    /// The programs of a module. Its times are equal to those of its `.axmodel`.
+    pub fn new(module: &Module) -> Result<Self, String> {
+        if module.link.is_some() {
+            return Err(NO_LINK.into());
+        }
+        let mut cores = Vec::new();
+        for programs in module_programs(module)? {
+            let mut sources = Vec::new();
+            for program in programs {
+                let copies = program.copies.into_iter();
+                let copies = copies.map(|copy| (copy.start_inst, (copy.dst, copy.raw)));
+                sources.push(Source {
+                    insts: Arc::new(program.insts),
+                    copies: Arc::new(copies.collect()),
+                    branches: None,
+                });
+            }
+            cores.push(sources);
+        }
+        Ok(Self {
+            cores,
+            buffers: asm::count_buffers(module),
+        })
+    }
+
+    /// As `simulate`.
+    pub fn simulate(&self, costs: &Costs) -> Result<Report, String> {
+        run_once(self, costs)
+    }
+
+    /// As `simulate_passes`.
+    pub fn simulate_passes(&self, costs: &Costs, passes: &[f64]) -> Result<Vec<Report>, String> {
+        run(self, costs, passes)
+    }
+}
+
+const NO_LINK: &str = "a kernel with C2C programs has no timing model";
+
 fn read_programs(axmodel: &[u8], path: Option<&Branches>) -> Result<Programs, String> {
     if has_link_programs(axmodel)? {
-        return Err("a kernel with C2C programs has no timing model".to_string());
+        return Err(NO_LINK.into());
     }
     let mut cores = Vec::new();
     for (index, core) in find_core_streams(axmodel)?.iter().enumerate() {
@@ -390,13 +430,13 @@ fn read_programs(axmodel: &[u8], path: Option<&Branches>) -> Result<Programs, St
     })
 }
 
-fn run_once(programs: Programs, costs: &Costs) -> Result<Report, String> {
+fn run_once(programs: &Programs, costs: &Costs) -> Result<Report, String> {
     let mut reports = run(programs, costs, &[costs.until_passes])?;
     Ok(reports.remove(0))
 }
 
 /// One report for each number of passes.
-fn run(programs: Programs, costs: &Costs, passes: &[f64]) -> Result<Vec<Report>, String> {
+fn run(programs: &Programs, costs: &Costs, passes: &[f64]) -> Result<Vec<Report>, String> {
     let mut reports = vec![None; passes.len()];
     let mut engines = Vec::new();
     if !passes.is_empty() {
@@ -414,7 +454,7 @@ fn run(programs: Programs, costs: &Costs, passes: &[f64]) -> Result<Vec<Report>,
 }
 
 impl<'a> Engine<'a> {
-    fn new(programs: Programs, costs: &'a Costs, passes: &[f64]) -> Self {
+    fn new(programs: &Programs, costs: &'a Costs, passes: &[f64]) -> Self {
         let mut engine = Self {
             costs,
             runs: passes.iter().copied().enumerate().collect(),
@@ -428,11 +468,11 @@ impl<'a> Engine<'a> {
             dram: Dram::new(costs.dram_bytes),
             dram_generation: 0,
         };
-        for (core, programs) in programs.cores.into_iter().enumerate() {
+        for (core, programs) in programs.cores.iter().enumerate() {
             let mut dispatchers = Vec::new();
-            for (program, source) in programs.into_iter().enumerate() {
+            for (program, source) in programs.iter().enumerate() {
                 dispatchers.push(Dispatcher {
-                    source,
+                    source: source.clone(),
                     pc: 0,
                     state: DispatcherState::Scheduled,
                     gprs: Gprs::default(),
@@ -1288,7 +1328,7 @@ mod tests {
     }
 
     fn run_cores(cores: Vec<Vec<Source>>, costs: &Costs) -> Result<Report, String> {
-        run_once(Programs { cores, buffers: 0 }, costs)
+        run_once(&Programs { cores, buffers: 0 }, costs)
     }
 
     fn core_time(cores: Vec<Vec<Source>>, costs: &Costs) -> f64 {
