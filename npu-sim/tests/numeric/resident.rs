@@ -201,6 +201,10 @@ fn incorrect_blocks_give_the_reason() {
         .map(|_| ());
     let found = found.expect_err("flags");
     assert!(found.contains("can have flags"), "{found}");
+    let ahead = ["command_ahead=64", "early_copy=0"];
+    let found = parse(RESIDENT).and_then(|s| s.module(&ahead)).map(|_| ());
+    let found = found.expect_err("two settings");
+    assert!(found.contains("needs command_merge"), "{found}");
     assert!(
         Source::parse(RESIDENT).is_err(),
         "a kernel without its files"
@@ -262,14 +266,15 @@ fn the_kernel_starts_the_next_command() {
     assert_eq!(simulator.read(rows[COMMANDS], 2 * VALUES), bf16(&want));
 }
 
-/// `y = w - x`. Each part has jobs of its own.
+/// `y = w - x`. Each part has jobs of its own. No kernel writes `w`, so its load can run during
+/// the command before.
 const SUBTRACT: &str = "kernel subtract
 param n_cores = 4 in [1, 4]
 param parts = 1 in [1, 32]
 cores n_cores
 program_bytes 8192
 input x fp32[128, 8]
-input w fp32[128, 8]
+fixed input w fp32[128, 8]
 output y fp32[128, 8]
 segment {
     let rows = 128 / cores / parts
@@ -319,11 +324,14 @@ fn check_choices(texts: [&str; 4]) {
     let kernels = texts.map(|text| Source::parse(text).expect("a source"));
     let block = Source::resident("k", &kernels.each_ref()).expect("a source");
     let mut all = HashSet::new();
-    let choices: [&[&str]; 4] = [
+    // The loads before a command are complete, in part, or not there.
+    let choices: [&[&str]; 6] = [
         &[],
         &["command_merge=0"],
         &["early_copy=0"],
         &["early_copy=0", "command_merge=0"],
+        &["command_ahead=65536"],
+        &["command_ahead=512"],
     ];
     for settings in choices {
         let definitions = [&["command_chain=1"], settings].concat();
@@ -332,6 +340,10 @@ fn check_choices(texts: [&str; 4]) {
         let text = print(&module).expect("a text");
         assert_eq!(npu_tinyc::asm::parse(&text).expect("a module"), module);
         assert!(all.insert(text), "{settings:?} has no effect");
+        let names = module.cores.iter().flat_map(|core| &core.code);
+        let loads = names.filter(|code| code.name.starts_with("ahead")).count();
+        let ahead = settings.iter().any(|s| s.starts_with("command_ahead"));
+        assert_eq!(loads > 0, ahead);
 
         let mut simulator = Simulator::new(&module);
         let weights: Vec<u64> = (0..count)

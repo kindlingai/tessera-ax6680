@@ -1,11 +1,13 @@
 //! Resident blocks. The kernel stays on the device, and the host selects which commands of the
 //! block run. Each command is a kernel of its own, with addresses from a table.
 
+use super::jobs::S32;
 use super::parse::{Domain, Expr, ExprKind, Item, Stmt};
 use super::run::{Header, Machine};
 use super::value::{Dim, Place, Slice, Value};
 use crate::asm::{Argument, ChipAddress};
-use crate::compile::kernel::PROGRAM_BYTES;
+use crate::compile::ahead::CommandSegments;
+use crate::compile::kernel::{OCM_END, POINTER_BYTES, PROGRAM_BYTES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
@@ -288,6 +290,10 @@ impl Machine<'_> {
         let early = u32::from(!self.kernel.late_copy());
         let early = self.block_param("early_copy", early, 0..=1)? > 0;
         self.kernel.set_late_copy(!early);
+        let most_ahead = self.block_param("command_ahead", 0, 0..=OCM_END)?;
+        if most_ahead > 0 && !(merge && early) {
+            return Err("command_ahead needs command_merge = 1 and early_copy = 1".into());
+        }
         let commands = match self.commands {
             Some(commands) => commands.clone(),
             None => {
@@ -309,19 +315,36 @@ impl Machine<'_> {
         self.header.channels = commands.channels;
         if self.module.is_some() {
             self.start_loops(&commands)?;
+            // With loads of the next command, its table must not use the OCM of this one.
+            let mut tables = Vec::new();
+            if most_ahead > 0 {
+                for command in &commands.commands {
+                    tables.push(self.allocate(S32, &[command.rows, 2], true)?);
+                }
+            }
+            let mut ran = Vec::new();
             let all: Vec<_> = selected.iter().zip(&commands.commands).collect();
             for some in all.chunks(group as usize) {
                 let (_, first) = some[0];
-                let run = |machine: &mut Self| {
+                let mut run = |machine: &mut Self| {
                     for (one, command) in some {
-                        machine.run_command(one, command, merge)?;
+                        // The tensors of two commands start at different ends of OCM.
+                        let at = ran.len();
+                        machine
+                            .kernel
+                            .set_reversed(!tables.is_empty() && at % 2 == 1);
+                        ran.push(machine.run_command(one, command, merge, tables.get(at))?);
                     }
+                    machine.kernel.set_reversed(false);
                     Ok(())
                 };
                 match first.select[..] {
                     [group, _] => self.when_word(group, run)?,
                     _ => run(self)?,
                 }
+            }
+            if most_ahead > 0 {
+                self.kernel.load_ahead(&ran, most_ahead);
             }
         }
         if self.module.is_some() {
@@ -343,10 +366,29 @@ impl Machine<'_> {
         self.when(|machine| machine.command_word(word), run)
     }
 
-    fn run_command(&mut self, selected: &Selected, command: &Command, merge: bool) -> Result<()> {
+    fn run_command(
+        &mut self,
+        selected: &Selected,
+        command: &Command,
+        merge: bool,
+        table: Option<&Slice>,
+    ) -> Result<CommandSegments> {
         let word = command.select.last().ok_or("a command has no element")?;
+        let first = self.kernel.segments().len();
+        let mut words = Vec::new();
+        for &word in &command.select {
+            words.push(self.command_word(word)?.address()?);
+        }
+        let mut loaded = None;
+        let mut fixed = Vec::new();
         self.when_word(*word, |machine| {
             let scope = machine.innermost();
+            let table = match table {
+                Some(table) => table.clone(),
+                None => machine.allocate(S32, &[command.rows, 2], true)?,
+            };
+            loaded = Some(table.ocm()?);
+            machine.define("command_table", Value::Tensor(table.clone()), scope)?;
             for (name, value) in [
                 ("command_rows", command.rows),
                 ("command_address", command.table),
@@ -359,8 +401,6 @@ impl Machine<'_> {
             if machine.core >= command.cores {
                 return machine.channels.end_command(&positions, command.table);
             }
-            let table = machine.find("command_table").cloned();
-            let table = table.ok_or("the command has no table")?.tensor()?;
             let mut flags = machine.command_word(0)?;
             // The flags are next to each other from the first one.
             flags.dims = vec![Dim {
@@ -377,9 +417,18 @@ impl Machine<'_> {
                 remote: command.remote.clone(),
             };
             machine.continues = merge;
-            machine.run_selected(selected, Some(bound))?;
+            let pointer_at = bound.table.address()?;
+            let header = machine.run_selected(selected, Some(bound))?;
             machine.continues = false;
+            let rows = header.fixed.iter().map(|&row| row as u32);
+            fixed.extend(rows.map(|row| pointer_at + row * POINTER_BYTES));
             machine.channels.end_command(&positions, command.table)
+        })?;
+        Ok(CommandSegments {
+            segments: first..self.kernel.segments().len(),
+            words,
+            table: loaded.ok_or("the command has no table")?,
+            fixed,
         })
     }
 

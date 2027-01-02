@@ -93,6 +93,8 @@ fn fixed_files() -> Result<Files> {
 pub(super) struct Header {
     pub cores: Option<u32>,
     pub inputs: Vec<Argument>,
+    /// Inputs that no kernel of a resident block writes.
+    pub fixed: HashSet<usize>,
     pub outputs: Vec<Argument>,
     pub constants: Vec<Constant>,
     pub params: Vec<Param>,
@@ -532,7 +534,7 @@ impl<'a> Machine<'a> {
     /// that the statements kept.
     fn inner(&mut self, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         self.scopes.push(HashMap::new());
-        let kept = self.kernel.kept_bytes();
+        let kept = self.kernel.kept();
         let result = run(self);
         if !self.in_segment {
             self.kernel.release_kept(kept);
@@ -629,10 +631,16 @@ impl<'a> Machine<'a> {
             } => self.define_constant(name, function, operands),
             StmtKind::Argument {
                 input,
+                fixed,
                 name,
                 index,
                 shape,
-            } => self.argument(*input, name, index.as_ref(), shape),
+            } => {
+                if *fixed {
+                    self.header.fixed.insert(self.header.inputs.len());
+                }
+                self.argument(*input, name, index.as_ref(), shape)
+            }
             StmtKind::Include(name) => {
                 let files = self.files;
                 self.block(&files[name]).map_err(|e| format!("{name}: {e}"))
@@ -743,7 +751,7 @@ impl<'a> Machine<'a> {
         let outer = self.scopes.split_off(1);
         let segment_scope = self.segment_scope.take();
         self.scopes.push(arguments);
-        let kept = self.kernel.kept_bytes();
+        let kept = self.kernel.kept();
         let result = self.block(&body);
         if !self.in_segment {
             self.kernel.release_kept(kept);

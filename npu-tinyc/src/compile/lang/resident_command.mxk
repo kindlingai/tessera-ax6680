@@ -1,11 +1,11 @@
-# The start of one command. The compiler gives `command_rows`, `command_address` and
-# `command_cores`. The exchange lets the command use the results of the commands before it. No
-# command writes the addresses, so their load does not wait. With `command_merge`, the first
-# segment of the command continues this one.
+# The start of one command. The compiler gives `command_rows`, `command_address`, `command_cores`
+# and the tensor `command_table`. The exchange lets the command use the results of the commands
+# before it. No command writes the addresses, so their load does not wait. With `command_merge`,
+# the first segment of the command continues this one.
 segment {
     if core < command_cores {
         let addresses = s32[command_rows, 2] at words[command_address..+2]
-        keep command_table = load addresses
+        command_table[:] = load addresses
     }
     if cores > 1 {
         exchange

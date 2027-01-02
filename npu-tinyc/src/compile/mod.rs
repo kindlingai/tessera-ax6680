@@ -1,6 +1,8 @@
 //! Generates assembly modules for the maix2027 from kernel descriptions.
 
+mod ahead;
 mod channel;
+mod footprint;
 mod function;
 mod fused;
 mod kernel;

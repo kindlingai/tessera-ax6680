@@ -289,10 +289,10 @@ impl Machine<'_> {
         }
         let unit = self.unit("sdma", &SDMA_UNITS, call.unit.as_ref())?;
         // Another core can write the data at a loaded address.
-        let loaded = matches!(
-            from.whole().place,
-            Place::At(..) | Place::From(RowsOf::At(..), ..)
-        );
+        let loaded = match from.whole().place {
+            Place::At(..) | Place::From(RowsOf::At(..), ..) => !self.is_fixed(from),
+            _ => false,
+        };
         let after = self.exchanged.filter(|_| is_output || loaded);
         let to = self.target(target, from.element, &from.shape(), keep)?;
         let (mut source, view) = copy_views(from, &to)?;
@@ -319,6 +319,16 @@ impl Machine<'_> {
             self.agreed.insert(to.ocm()?);
         }
         Ok(to)
+    }
+
+    /// Whether the data is in an input that no kernel of a resident block writes.
+    fn is_fixed(&self, slice: &Slice) -> bool {
+        let place = match slice.whole().place {
+            Place::From(rows_of, ..) => rows_of.place(),
+            place => place,
+        };
+        let row = self.bound.as_ref().and_then(|bound| bound.row(place));
+        row.is_some_and(|row| self.header.fixed.contains(&row))
     }
 
     fn store(&mut self, call: &Call, from: &Slice, target: Slice) -> Result<Slice> {

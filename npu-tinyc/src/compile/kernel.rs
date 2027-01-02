@@ -1,5 +1,6 @@
 //! Tensors, jobs and OCM allocation of a kernel for one core.
 
+use super::ahead::Ahead;
 use super::function::Function;
 use super::matmul::{FloatType, Format};
 use crate::asm::ElementType;
@@ -84,6 +85,47 @@ impl View {
         }
         starts.sort_unstable();
         starts
+    }
+
+    /// Parts of equal size that come one after the other: the iterations of the last loop, or the
+    /// beats of a single line.
+    fn parts(&self) -> Loop {
+        let beats = Loop {
+            stride: BEAT_BYTES,
+            count: self.line_bytes / BEAT_BYTES,
+        };
+        self.loops.last().copied().unwrap_or(beats)
+    }
+
+    /// The first `count` parts, and the other parts.
+    fn split_at(&self, count: u32) -> (Self, Self) {
+        let parts = self.parts();
+        let (mut first, mut rest) = (self.clone(), self.clone());
+        rest.address = self.address.wrapping_add(parts.stride.wrapping_mul(count));
+        match (first.loops.last_mut(), rest.loops.last_mut()) {
+            (Some(first), Some(rest)) => (first.count, rest.count) = (count, rest.count - count),
+            _ => {
+                first.line_bytes = count * BEAT_BYTES;
+                rest.line_bytes -= first.line_bytes;
+            }
+        }
+        (first, rest)
+    }
+
+    /// Divide a copy from one view to another into two copies. The first one has at most `most`
+    /// bytes. None if the views do not have the same parts, or if a copy has no data.
+    pub fn split_copy(from: &Self, to: &Self, most: u32) -> Option<[(Self, Self); 2]> {
+        let count = from.parts().count;
+        let full_beats = |view: &Self| view.line_bytes.is_multiple_of(BEAT_BYTES);
+        if count != to.parts().count || !full_beats(from) || !full_beats(to) {
+            return None;
+        }
+        let first = most / (to.bytes() / count);
+        if first == 0 || first >= count {
+            return None;
+        }
+        let (from, to) = (from.split_at(first), to.split_at(first));
+        Some([(from.0, to.0), (from.1, to.1)])
     }
 
     /// Whether the two views have a byte in common.
@@ -427,7 +469,18 @@ pub struct Kernel {
     tensors: usize,
     small_used: u32,
     main_used: u32,
-    kept: u32,
+    kept: Kept,
+    /// The tensors start at the other end of OCM.
+    reversed: bool,
+    /// Loads of a segment that can run during the segment before it.
+    ahead: BTreeMap<usize, Ahead>,
+}
+
+/// Bytes of the tensors that later segments can also use, at each end of the main part of OCM.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Kept {
+    low: u32,
+    high: u32,
 }
 
 fn programs_end(bytes: u32) -> Result<u32, String> {
@@ -453,7 +506,9 @@ impl Default for Kernel {
             tensors: 0,
             small_used: 0,
             main_used: 0,
-            kept: 0,
+            kept: Kept::default(),
+            reversed: false,
+            ahead: BTreeMap::new(),
         }
     }
 }
@@ -536,6 +591,25 @@ impl Kernel {
         self.when.push(When { word, segments });
     }
 
+    /// Add a segment after `segment`, with the jobs that are left when the loads in `ahead` ran
+    /// before it. The core runs one of the two segments.
+    pub fn add_alternative(&mut self, segment: usize, ahead: Ahead, jobs: Vec<(EuId, Job)>) {
+        let added = segment + 1;
+        let moved = |at: usize| if at >= added { at + 1 } else { at };
+        self.segments.insert(added, jobs);
+        for when in &mut self.when {
+            when.segments = moved(when.segments.start)..moved(when.segments.end);
+        }
+        fn move_keys<T>(map: &mut BTreeMap<usize, T>, moved: impl Fn(usize) -> usize) {
+            let old = std::mem::take(map).into_iter();
+            map.extend(old.map(|(at, value)| (moved(at), value)));
+        }
+        move_keys(&mut self.until, moved);
+        move_keys(&mut self.channels, moved);
+        move_keys(&mut self.ahead, moved);
+        self.ahead.insert(added, ahead);
+    }
+
     /// Repeat all segments. If the cores exchange data, they also complete each iteration
     /// together, so all cores must stop after the same iteration.
     pub fn set_repeat(&mut self, repeat: Repeat) {
@@ -579,18 +653,30 @@ impl Kernel {
         id
     }
 
-    /// End of the main part of OCM. The tensors that are kept are after it.
-    fn main_end(&self) -> u32 {
-        SMALL_START - self.kept
+    /// Loads that can run during the segment before. The key is the segment that the core runs
+    /// after them, in place of the segment before the key.
+    pub fn ahead(&self) -> &BTreeMap<usize, Ahead> {
+        &self.ahead
+    }
+
+    /// Select the end of OCM where the next tensors start. Then the tensors of two segments can
+    /// have different places.
+    pub fn set_reversed(&mut self, reversed: bool) {
+        self.reversed = reversed;
+    }
+
+    /// The main part of OCM without the tensors that are kept.
+    fn main(&self) -> Range<u32> {
+        self.start + self.kept.low..SMALL_START - self.kept.high
     }
 
     /// Bytes of the main part of OCM that no tensor uses.
     pub fn free_bytes(&self) -> u32 {
-        self.main_end() - self.start - self.main_used
+        self.main().len() as u32 - self.main_used
     }
 
     fn check_main(&self) -> Result<(), String> {
-        let needed = self.main_used + self.kept;
+        let needed = self.main_used + self.kept.low + self.kept.high;
         let available = SMALL_START - self.start;
         if needed > available {
             return Err(format!(
@@ -600,22 +686,30 @@ impl Kernel {
         Ok(())
     }
 
-    pub fn kept_bytes(&self) -> u32 {
+    pub fn kept(&self) -> Kept {
         self.kept
     }
 
-    /// Let the next segments use the OCM of the tensors kept after `kept_bytes` gave `kept`.
-    pub fn release_kept(&mut self, kept: u32) {
+    /// Let the next segments use the OCM of the tensors kept after `kept` gave this value.
+    pub fn release_kept(&mut self, kept: Kept) {
         self.kept = kept;
     }
 
     /// A tensor that later segments can also use.
     pub fn kept_tensor(&mut self, bytes: u32) -> Result<Tensor, String> {
-        self.kept += bytes.next_multiple_of(BEAT_BYTES);
+        let bytes = bytes.next_multiple_of(BEAT_BYTES);
+        let side = match self.reversed {
+            true => &mut self.kept.low,
+            false => &mut self.kept.high,
+        };
+        *side += bytes;
         self.check_main()?;
         Ok(Tensor {
             id: self.tensor_id(),
-            address: self.main_end(),
+            address: match self.reversed {
+                true => self.main().start - bytes,
+                false => self.main().end,
+            },
         })
     }
 
@@ -623,14 +717,22 @@ impl Kernel {
         let bytes = bytes.next_multiple_of(BEAT_BYTES);
         let id = self.tensor_id();
         if SMALL_START + self.small_used + bytes <= OCM_END {
-            let address = SMALL_START + self.small_used;
+            let address = self.next_address(SMALL_START..OCM_END, self.small_used, bytes);
             self.small_used += bytes;
             return Ok(Tensor { id, address });
         }
-        let address = self.start + self.main_used;
         self.main_used += bytes;
         self.check_main()?;
+        let address = self.next_address(self.main(), self.main_used - bytes, bytes);
         Ok(Tensor { id, address })
+    }
+
+    /// The address of a tensor in a part of OCM that has `used` bytes of other tensors.
+    fn next_address(&self, part: Range<u32>, used: u32, bytes: u32) -> u32 {
+        match self.reversed {
+            true => part.end - used - bytes,
+            false => part.start + used,
+        }
     }
 
     /// At most `count` groups of tensors with the sizes in `bytes`, as many as fit in `free` bytes
@@ -655,7 +757,29 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use super::View;
+    use super::{Loop, View};
+
+    #[test]
+    fn a_copy_can_be_two_copies() {
+        let from = View::rows(0, 64, 256, 8);
+        let to = View {
+            address: 0x1000,
+            line_bytes: 32,
+            loops: [(32, 2), (64, 8)]
+                .map(|(stride, count)| Loop { stride, count })
+                .into(),
+        };
+        let [first, rest] = View::split_copy(&from, &to, 200).expect("two copies");
+        assert_eq!(first.0, View::rows(0, 64, 256, 3));
+        assert_eq!(rest.0, View::rows(768, 64, 256, 5));
+        assert_eq!((first.1.bytes(), rest.1.address), (192, 0x1000 + 192));
+        assert!(View::split_copy(&from, &to, 32).is_none());
+
+        let line = |address, bytes| (View::line(address, bytes), View::line(address, bytes));
+        let (from, to) = line(0x40, 128);
+        let copies = View::split_copy(&from, &to, 100).expect("two copies");
+        assert_eq!(copies, [line(0x40, 96), line(0xa0, 32)]);
+    }
 
     #[test]
     fn columns_of_the_same_rows_do_not_overlap() {

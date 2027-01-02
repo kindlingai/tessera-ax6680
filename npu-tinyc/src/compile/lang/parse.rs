@@ -151,6 +151,8 @@ pub enum StmtKind {
     },
     Argument {
         input: bool,
+        /// No kernel of a resident block writes the data.
+        fixed: bool,
         name: String,
         index: Option<Expr>,
         shape: Type,
@@ -672,13 +674,18 @@ impl Parser {
                     operands,
                 }
             }
-            "input" | "output" => {
+            "fixed" | "input" | "output"
+                if word != "fixed"
+                    || matches!(self.peek(), Token::Name(next) if next == "input") =>
+            {
+                let fixed = word == "fixed" && self.take_word("input");
                 let name = self.name()?;
                 let index = self.count()?;
                 let shape = self.shape()?;
-                let input = word == "input";
+                let input = fixed || word == "input";
                 StmtKind::Argument {
                     input,
+                    fixed,
                     name,
                     index,
                     shape,
