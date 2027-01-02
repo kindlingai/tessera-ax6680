@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.9.0](https://github.com/kindlingai/open-npu/compare/v0.8.1...v0.9.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* **tinyc:** the functions of Source, MatMul::module and Fused::module return compile::Error. String::from gives the message.
+
+### Features
+
+* **npu-sim:** predict several numbers of passes and modules without a file ([#113](https://github.com/kindlingai/open-npu/issues/113)) ([e228eac](https://github.com/kindlingai/open-npu/commit/e228eac691b759aecc2a081fbd83b33587df76fe))
+* **tinyc:** tell a kernel that is too large from an incorrect kernel ([#115](https://github.com/kindlingai/open-npu/issues/115)) ([f52d5af](https://github.com/kindlingai/open-npu/commit/f52d5af0907239d205c2cc837b89bd42c5d14f30))
+* **tinyc:** transpose bf16 data with dau.transpose ([#111](https://github.com/kindlingai/open-npu/issues/111)) ([40c3b76](https://github.com/kindlingai/open-npu/commit/40c3b76a8121661bf0f6d51cce2c05f53ad165b5))
+
+
+### Bug Fixes
+
+* **npu-sim:** check the order of streams with many transfers ([#114](https://github.com/kindlingai/open-npu/issues/114)) ([1b4c8c9](https://github.com/kindlingai/open-npu/commit/1b4c8c99a9065f544beb9628a1fa02088db65607))
+* **tinyc:** accept bf16 weights before the default start of the tensors ([#108](https://github.com/kindlingai/open-npu/issues/108)) ([fae68d7](https://github.com/kindlingai/open-npu/commit/fae68d78a88d3886bd26330edf8bde9fc3cc2504))
+* **tinyc:** release the kept tensors of each pass of a for loop ([#106](https://github.com/kindlingai/open-npu/issues/106)) ([332f297](https://github.com/kindlingai/open-npu/commit/332f297497c1ab26663184f24300088980c4e082))
+
+
+### Performance
+
+* **tinyc:** find matches from a table of their first bytes ([#109](https://github.com/kindlingai/open-npu/issues/109)) ([de0e9d2](https://github.com/kindlingai/open-npu/commit/de0e9d2e306229f698147ef80ce068046ef2fba9))
+* **tinyc:** load the next command of a joined kernel while a command runs ([#110](https://github.com/kindlingai/open-npu/issues/110)) ([b5281f8](https://github.com/kindlingai/open-npu/commit/b5281f80d14e8ead244144a2554d2f044eb92410))
+* **tinyc:** refuse a kernel that is too large when a segment closes ([#112](https://github.com/kindlingai/open-npu/issues/112)) ([8ca94aa](https://github.com/kindlingai/open-npu/commit/8ca94aa575ab22678b4bdba922adf46af7aa983e))
+
 ## [0.8.1](https://github.com/kindlingai/open-npu/compare/v0.8.0...v0.8.1) (2027-01-01)
 
 
