@@ -476,7 +476,7 @@ pub struct Kernel {
     reversed: bool,
     /// Loads of a segment that can run during the segment before it.
     ahead: BTreeMap<usize, Ahead>,
-    far: BTreeMap<usize, usize>,
+    far: BTreeMap<usize, Vec<usize>>,
 }
 
 /// Bytes of the tensors that later segments can also use, at each end of the main part of OCM.
@@ -666,11 +666,11 @@ impl Kernel {
 
     /// Let `segment` also run the far loads of `ahead()[&key]`.
     pub fn set_far(&mut self, segment: usize, key: usize) {
-        self.far.insert(segment, key);
+        self.far.entry(segment).or_default().push(key);
     }
 
-    /// The key in `ahead()` of the far loads that each segment runs.
-    pub fn far(&self) -> &BTreeMap<usize, usize> {
+    /// The keys in `ahead()` of the far loads that each segment runs.
+    pub fn far(&self) -> &BTreeMap<usize, Vec<usize>> {
         &self.far
     }
 
@@ -680,10 +680,10 @@ impl Kernel {
         self.reversed = reversed;
     }
 
-    /// Let each segment use only one half of the part for small tensors. Then two segments that
-    /// start at different ends have different places for these tensors too.
-    pub fn divide_small(&mut self) {
-        self.small_most = (OCM_END - SMALL_START) / 2;
+    /// Let the next segments use only one half of the part for small tensors. Then two segments
+    /// that start at different ends have different places for these tensors too.
+    pub fn divide_small(&mut self, divided: bool) {
+        self.small_most = (OCM_END - SMALL_START) / (1 + u32::from(divided));
     }
 
     /// The main part of OCM without the tensors that are kept.

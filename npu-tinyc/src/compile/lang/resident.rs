@@ -6,7 +6,7 @@ use super::parse::{Domain, Expr, ExprKind, Item, Stmt};
 use super::run::{Header, Machine};
 use super::value::{Dim, Place, Slice, Value};
 use crate::asm::{Argument, ChipAddress};
-use crate::compile::ahead::CommandSegments;
+use crate::compile::ahead::{AheadLimits, BlockPart, CommandSegments};
 use crate::compile::kernel::{OCM_END, POINTER_BYTES, PROGRAM_BYTES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
@@ -19,12 +19,16 @@ pub(super) const COMMAND: &str = "resident_command.mxk";
 pub(super) const END: &str = "resident_end.mxk";
 const TAKE: &str = "resident_take.mxk";
 const GIVE: &str = "resident_give.mxk";
-pub(super) const FILES: [(&str, &str); 5] = [
+const PEEK: &str = "resident_peek.mxk";
+const EMPTY: &str = "resident_empty.mxk";
+pub(super) const FILES: [(&str, &str); 7] = [
     (START, include_str!("resident_start.mxk")),
     (COMMAND, include_str!("resident_command.mxk")),
     (END, include_str!("resident_end.mxk")),
     (TAKE, include_str!("resident_take.mxk")),
     (GIVE, include_str!("resident_give.mxk")),
+    (PEEK, include_str!("resident_peek.mxk")),
+    (EMPTY, include_str!("resident_empty.mxk")),
 ];
 
 /// Elements for the start, the flag to continue, and the number from the host.
@@ -332,6 +336,11 @@ impl Machine<'_> {
         if most_ahead > 0 && !(merge && early) {
             return Err("command_ahead needs command_merge = 1 and early_copy = 1".into());
         }
+        let most_stop = self.block_param("stop_ahead", 0, 0..=OCM_END)?;
+        if most_stop > 0 && !(chain && merge && early) {
+            let needs = "command_chain = 1, command_merge = 1 and early_copy = 1";
+            return Err(format!("stop_ahead needs {needs}"));
+        }
         let far = self.far_bytes(count)?;
         if most_ahead == 0 && far.iter().any(|&bytes| bytes > 0) {
             return Err("command_far needs command_ahead".into());
@@ -373,33 +382,39 @@ impl Machine<'_> {
             self.fixed_block(TAKE)?;
             self.start_loops(&commands)?;
             // With loads of the next command, its table must not use the OCM of this one.
+            let is_stop = |at: usize| selected[at].file.is_none();
             let mut tables = Vec::new();
-            if most_ahead > 0 {
-                self.kernel.divide_small();
-                let kernels = selected.iter().zip(&commands.commands);
-                for (_, command) in kernels.filter(|(one, _)| one.file.is_some()) {
-                    tables.push(self.allocate(S32, &[command.rows, 2], true)?);
-                }
+            for (at, command) in commands.commands.iter().enumerate() {
+                let after_stop = (at.saturating_sub(2)..at).any(is_stop);
+                let has_loads = most_ahead > 0 || (most_stop > 0 && after_stop);
+                tables.push(match has_loads && !is_stop(at) {
+                    true => Some(self.allocate(S32, &[command.rows, 2], true)?),
+                    false => None,
+                });
             }
-            let mut ran = Vec::new();
+            let (mut ran, mut count) = (Vec::new(), 0);
             let all: Vec<_> = selected.iter().zip(&commands.commands).collect();
             for some in all.chunks(group as usize) {
                 let (_, first) = some[0];
                 let mut run = |machine: &mut Self| {
                     for (one, command) in some {
+                        let at = ran.len();
                         let Some(file) = &one.file else {
-                            machine.stop(command)?;
+                            ran.push(machine.stop(command, most_stop > 0)?);
                             continue;
                         };
                         // The tensors of two commands start at different ends of OCM.
-                        let at = ran.len();
-                        machine
-                            .kernel
-                            .set_reversed(!tables.is_empty() && at % 2 == 1);
-                        let table = tables.get(at);
-                        ran.push(machine.run_command(at, (one, file), command, merge, table)?);
+                        let table = tables[at].as_ref();
+                        let has_loads = table.is_some();
+                        machine.kernel.divide_small(has_loads);
+                        machine.kernel.set_reversed(has_loads && count % 2 == 1);
+                        count += 1;
+                        let ran_command =
+                            machine.run_command(at, (one, file), command, merge, table)?;
+                        ran.push(BlockPart::Command(ran_command));
+                        machine.kernel.set_reversed(false);
+                        machine.kernel.divide_small(false);
                     }
-                    machine.kernel.set_reversed(false);
                     Ok(())
                 };
                 match first.select[..] {
@@ -407,13 +422,12 @@ impl Machine<'_> {
                     _ => run(self)?,
                 }
             }
-            if most_ahead > 0 {
-                let far = selected.iter().zip(far);
-                let far = far.filter(|(one, _)| one.file.is_some());
-                let far: Vec<_> = far.map(|(_, bytes)| bytes).collect();
-                // A stop is between two commands, so no load goes past it.
-                self.kernel.load_ahead(&ran, most_ahead, &far);
-            }
+            let limits = AheadLimits {
+                near: most_ahead,
+                far,
+                stop: most_stop,
+            };
+            self.kernel.load_ahead(&ran, &limits);
             self.end_loops(&commands)?;
             self.fixed_block(GIVE)?;
         }
@@ -434,11 +448,28 @@ impl Machine<'_> {
     }
 
     /// Give the command back and wait for the next one, if the command selects this stop.
-    fn stop(&mut self, command: &Command) -> Result<()> {
+    /// With `loads`, a segment before the wait can load data for the commands after the stop.
+    fn stop(&mut self, command: &Command, loads: bool) -> Result<BlockPart> {
         let word = command.select.last().ok_or("a stop has no element")?;
+        let first = self.kernel.segments().len();
+        let mut host = first;
         self.when_word(*word, |machine| {
             machine.fixed_block(GIVE)?;
-            machine.fixed_block(TAKE)
+            if loads {
+                machine.fixed_block(PEEK)?;
+                host = machine.kernel.segments().len();
+                machine.fixed_block(EMPTY)?;
+            }
+            machine.fixed_block(TAKE)?;
+            if loads {
+                // The tests for the loads need the command that TAKE got.
+                machine.fixed_block(EMPTY)?;
+            }
+            Ok(())
+        })?;
+        Ok(BlockPart::Stop {
+            segments: first..self.kernel.segments().len(),
+            host,
         })
     }
 

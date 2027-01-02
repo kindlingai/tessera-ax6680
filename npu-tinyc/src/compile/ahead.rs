@@ -7,6 +7,9 @@
 //! The far loads of a command run one command earlier, if no segment of the command between uses
 //! their OCM. The host can skip each command. Thus the command between loads the same data again
 //! if the far loads did not run.
+//!
+//! At a stop, the kernel waits for the host, and no unit has work. The loads of the two commands
+//! after the stop can run before this wait, in the same way as far loads.
 
 use super::footprint::Footprint;
 use super::kernel::{DramAddress, Job, Kernel, TensorId, View, Write};
@@ -26,6 +29,48 @@ pub struct CommandSegments {
     pub table: TensorId,
     /// OCM addresses of the pointers to the inputs that no kernel of the block writes.
     pub fixed: Vec<u32>,
+}
+
+/// A part of a resident block on one core.
+#[derive(Clone, Debug)]
+pub enum BlockPart {
+    Command(CommandSegments),
+    /// `host` is the segment that can load data before the kernel waits.
+    Stop {
+        segments: Range<usize>,
+        host: usize,
+    },
+}
+
+impl BlockPart {
+    fn segments(&self) -> &Range<usize> {
+        match self {
+            Self::Command(command) => &command.segments,
+            Self::Stop { segments, .. } => segments,
+        }
+    }
+
+    fn host(&self) -> usize {
+        match self {
+            Self::Command(command) => command.segments.end - 1,
+            Self::Stop { host, .. } => *host,
+        }
+    }
+
+    fn is_stop(&self) -> bool {
+        matches!(self, Self::Stop { .. })
+    }
+}
+
+/// The most bytes that each unit loads for a command before it starts.
+#[derive(Clone, Debug)]
+pub struct AheadLimits {
+    /// In the command before.
+    pub near: u32,
+    /// In the command before that one, for each part of the block.
+    pub far: Vec<u32>,
+    /// At a stop, for each of the two commands after it.
+    pub stop: u32,
 }
 
 impl CommandSegments {
@@ -133,27 +178,41 @@ impl Ahead {
 }
 
 impl Kernel {
-    /// Let the first loads of each command run during the command before it, with at most `most`
-    /// bytes for each unit. `far` has the same limit of each command for the loads that run one
-    /// command earlier. They come first.
-    pub fn load_ahead(&mut self, commands: &[CommandSegments], most: u32, far: &[u32]) {
+    /// Let the first loads of each command run during the command before it, one command earlier,
+    /// or at a stop. The loads that run earlier come first.
+    pub fn load_ahead(&mut self, parts: &[BlockPart], limits: &AheadLimits) {
         let mut firsts = Vec::new();
         let mut all = Vec::new();
-        // The last segment of a command, and the first segment of the command that it loads for.
+        // The segment that loads, and the first segment of the command that it loads for.
         let mut hosts = Vec::new();
-        for (at, next) in commands.iter().enumerate().skip(1) {
-            let before = &commands[at - 1];
+        for (at, part) in parts.iter().enumerate().skip(1) {
+            let BlockPart::Command(next) = part else {
+                continue;
+            };
+            let before = &parts[at - 1];
             let first = next.segments.start;
             if !self.can_load(before, next) {
                 continue;
             }
             let jobs = &self.segments()[first];
+            let source = match before {
+                BlockPart::Stop { .. } => Some(before),
+                BlockPart::Command(between) => {
+                    let source = at.checked_sub(2).map(|at| &parts[at]);
+                    source.filter(|source| self.can_load(source, between))
+                }
+            };
             let mut early = None;
-            if at > 1 && self.can_load(&commands[at - 2], before) {
-                let host = commands[at - 2].segments.end - 1;
-                let busy = self.footprint(host..before.segments.end);
-                early = Ahead::take(jobs, next, &busy, far[at]).map(|taken| (host, taken));
+            if let Some(source) = source {
+                let host = source.host();
+                let busy = self.footprint(host..first);
+                let most = match source {
+                    BlockPart::Stop { .. } => limits.stop,
+                    BlockPart::Command(_) => limits.far[at],
+                };
+                early = Ahead::take(jobs, next, &busy, most).map(|taken| (host, taken));
             }
+            let most = if before.is_stop() { 0 } else { limits.near };
             let busy = self.footprint(first - 1..first);
             let Some((host, (mut ahead, rest))) = early else {
                 let taken = Ahead::take(jobs, next, &busy, most);
@@ -196,10 +255,10 @@ impl Kernel {
         Footprint::of(self.segments()[segments].iter().flatten())
     }
 
-    /// Whether the last segment of a command can load data for the command after it.
-    fn can_load(&self, before: &CommandSegments, next: &CommandSegments) -> bool {
-        before.segments.end == next.segments.start
-            && self.always_ends(&before.segments)
+    /// Whether a part of the block can load data for the command after it.
+    fn can_load(&self, before: &BlockPart, next: &CommandSegments) -> bool {
+        before.segments().end == next.segments.start
+            && self.always_ends(before.segments())
             && self.always_starts(&next.segments)
     }
 

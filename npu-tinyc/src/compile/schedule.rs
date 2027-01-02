@@ -976,8 +976,8 @@ struct ProgramCode<'a> {
     /// The core can copy the microcode of the next segment while these segments run.
     early: &'a [bool],
     ahead: &'a BTreeMap<usize, Ahead>,
-    /// The key in `ahead` of the far loads that each segment runs.
-    far: &'a BTreeMap<usize, usize>,
+    /// The keys in `ahead` of the far loads that each segment runs.
+    far: &'a BTreeMap<usize, Vec<usize>>,
     repeat: Option<Repeat>,
     until: &'a BTreeMap<usize, u32>,
     when: &'a [When],
@@ -1048,6 +1048,11 @@ fn branch(gpr: u8, target: String) -> Statement {
     Statement::with_symbol(Inst::branchz(gpr, 0), Symbol::Offset(target))
 }
 
+/// The register that shows whether the far loads of a command ran.
+fn far_gpr(ahead: &Ahead) -> u8 {
+    FAR_GPRS[ahead.command as usize % FAR_GPRS.len()]
+}
+
 fn with_label(inst: Inst, label: String) -> Statement {
     let mut statement = Statement::from(inst);
     statement.label = Some(label);
@@ -1060,9 +1065,10 @@ const RUN_GPR: u8 = 5;
 const WORD_GPR: u8 = 6;
 /// Not 0 if the next command runs, in a segment that can load its data.
 const AHEAD_GPR: u8 = 8;
-/// The command of the last far loads that ran, or 0. Only the IO program uses this register and
-/// the next one, which is 0 if these loads are for the next command.
-const FAR_GPR: u8 = 9;
+/// The commands of the last far loads that ran, or 0. Two commands that are next to each other use
+/// different registers. Only the IO program uses them and `OTHER_GPR`, which is 0 if these loads
+/// are for the next command.
+const FAR_GPRS: [u8; 2] = [9, 13];
 const OTHER_GPR: u8 = 10;
 /// 0 if all microcode is in OCM. Only for programs with `kept`.
 const COPY_GPR: u8 = 11;
@@ -1350,7 +1356,7 @@ impl ProgramCode<'_> {
             }
             if !ahead.far.is_empty() {
                 let other = AddType::SetGprAndImm;
-                let other = Inst::add(other, OTHER_GPR, FAR_GPR, -ahead.command);
+                let other = Inst::add(other, OTHER_GPR, far_gpr(ahead), -ahead.command);
                 statements.push(other.into());
                 statements.push(branch(OTHER_GPR, have.clone()));
                 statements.extend(self.start_next(loads.far()));
@@ -1365,13 +1371,13 @@ impl ProgramCode<'_> {
     }
 
     /// Run the far loads of a command, if it runs.
-    fn load_far(&self, segment: usize, ahead: &Ahead) -> Vec<Statement> {
-        let not_far = format!("not_far{segment}");
+    fn load_far(&self, segment: usize, ahead: &Ahead, loads: &AheadCode) -> Vec<Statement> {
+        let not_far = format!("not_far{segment}.{}", ahead.command);
         // The test for the next command used the same register.
         let mut statements = vec![Inst::barrier().into()];
         statements.extend(self.test_ahead(&ahead.words, &not_far));
-        if let (IO, Some(loads)) = (self.vnpu, &self.segments[segment].far) {
-            let set = Inst::add(AddType::SetImm, FAR_GPR, 0, ahead.command);
+        if self.vnpu == IO {
+            let set = Inst::add(AddType::SetImm, far_gpr(ahead), 0, ahead.command);
             statements.push(set.into());
             statements.extend(self.start_ahead(loads));
             statements.extend(self.start_next(loads.far()));
@@ -1386,8 +1392,8 @@ impl ProgramCode<'_> {
         let streams = self.sections(segment).iter().flat_map(|s| &s.streams);
         let streams: Vec<StreamCode> = streams.cloned().collect();
         let near = self.ahead_in(segment);
-        let far = self.far.get(&segment).map(|key| &self.ahead[key]);
-        if near.is_none() && far.is_none() {
+        let far = self.far.get(&segment).map_or(&[][..], Vec::as_slice);
+        if near.is_none() && far.is_empty() {
             return self.start_streams(&streams);
         }
         let stores = match self.vnpu {
@@ -1398,17 +1404,20 @@ impl ProgramCode<'_> {
         if let Some((next, ahead)) = near {
             statements.extend(self.load_near(segment, next, ahead));
         }
-        if let Some(ahead) = far {
-            statements.extend(self.load_far(segment, ahead));
+        for (key, loads) in far.iter().zip(&self.segments[segment].far) {
+            statements.extend(self.load_far(segment, &self.ahead[key], loads));
         }
         statements.extend(self.start_next(&streams[stores..]));
         statements
     }
 
     /// Show that no far loads ran.
-    fn clear_far(&self) -> Option<Statement> {
-        let clear = self.vnpu == IO && !self.far.is_empty();
-        clear.then(|| Inst::add(AddType::SetImm, FAR_GPR, 0, 0).into())
+    fn clear_far(&self) -> Vec<Statement> {
+        if self.vnpu != IO || self.far.is_empty() {
+            return Vec::new();
+        }
+        let clear = |gpr| Inst::add(AddType::SetImm, gpr, 0, 0).into();
+        FAR_GPRS.map(clear).into()
     }
 }
 
@@ -1524,9 +1533,9 @@ struct Segment {
     compute: Vec<Code>,
     /// The IO streams from this one have only the stores at the end of the segment.
     stores: usize,
-    /// Loads for the next command, and far loads for the command after it.
+    /// Loads for the next command, and far loads for other commands after it.
     ahead: Option<AheadCode>,
-    far: Option<AheadCode>,
+    far: Vec<AheadCode>,
 }
 
 /// IO microcode that loads data of a command before it starts.
@@ -1692,7 +1701,7 @@ impl Scheduler {
             compute: section(&format!("compute{index}"), compute, stored),
             stores,
             ahead: None,
-            far: None,
+            far: Vec::new(),
         })
     }
 }
@@ -1760,10 +1769,10 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             before = Some(scheduler.uses.clone());
         }
         let loads = next[index].and_then(|next| ahead.get(&next));
-        let far = kernel.far().get(&index).map(|key| &ahead[key]);
-        let stores_at = match loads.or(far) {
-            Some(_) => Some(jobs_before_stores(jobs)?),
-            None => None,
+        let far = kernel.far().get(&index).map_or(&[][..], Vec::as_slice);
+        let stores_at = match loads.is_some() || !far.is_empty() {
+            true => Some(jobs_before_stores(jobs)?),
+            false => None,
         };
         let mut first = Vec::new();
         for (at, (eu, job)) in jobs.iter().enumerate() {
@@ -1783,13 +1792,10 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             let name = format!("ahead{index}");
             segment.ahead = Some(AheadCode::new(loads, &loads.loads, name, kernel.stored())?);
         }
-        if let Some(loads) = far {
-            segment.far = Some(AheadCode::new(
-                loads,
-                &[],
-                format!("far{index}"),
-                kernel.stored(),
-            )?);
+        for key in far {
+            let name = format!("far{index}.{key}");
+            let loads = AheadCode::new(&ahead[key], &[], name, kernel.stored())?;
+            segment.far.push(loads);
         }
         segments.push(segment);
         if ahead.contains_key(&index) {
