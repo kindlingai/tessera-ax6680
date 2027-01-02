@@ -2,9 +2,9 @@
 use crate::simulator::{bf16, Simulator};
 use npu_sim::exec::ADDRESS_UNIT;
 use npu_sim::timing::{simulate, Costs};
-use npu_tinyc::asm::{pointer_names, print, write_axmodel, PARAMS};
-use npu_tinyc::compile::Source;
-use npu_tinyc::isa::Decoded;
+use npu_tinyc::asm::{pointer_names, print, write_axmodel, Module, StreamCode, PARAMS};
+use npu_tinyc::compile::{Commands, Source};
+use npu_tinyc::isa::{Decoded, Inst};
 use npu_tinyc::regs::system_dma;
 use std::collections::HashSet;
 
@@ -374,10 +374,6 @@ fn one_core_can_have_a_segment_before_the_first_exchange() {
 
 /// `far` shows that the data of a command can be in OCM from two commands before.
 fn check_choices(texts: [&str; 4], far: bool) {
-    const VALUES: usize = 128 * 16;
-    let count = texts.len();
-    let bytes =
-        |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let kernels = texts.map(|text| Source::parse(text).expect("a source"));
     let block = Source::resident("k", &kernels.each_ref()).expect("a source");
     let mut all = HashSet::new();
@@ -398,10 +394,11 @@ fn check_choices(texts: [&str; 4], far: bool) {
         let module = block.module(&definitions).expect("a module");
         let text = print(&module).expect("a text");
         assert_eq!(npu_tinyc::asm::parse(&text).expect("a module"), module);
-        let names = module.cores.iter().flat_map(|core| &core.code);
-        let names: Vec<_> = names.map(|code| code.name.as_str()).collect();
+        let codes = module.cores.iter().flat_map(|core| &core.code);
+        let streams = codes.flat_map(|code| &code.streams);
+        let labels: Vec<_> = streams.map(|stream| stream.label.as_str()).collect();
         let is_set = |name| settings.iter().any(|s| s[8..].starts_with(name));
-        let has = |name| names.iter().any(|n| n.starts_with(name));
+        let has = |name| labels.iter().any(|label| label.contains(name));
         assert_eq!(has("ahead"), is_set("ahead"));
         assert_eq!(has("far"), is_set("far") && far);
         let has_effect = far || !is_set("far");
@@ -410,62 +407,108 @@ fn check_choices(texts: [&str; 4], far: bool) {
         // The time model also finds a microcode copy that starts before the last one ends.
         let file = write_axmodel(&module).expect("a file");
         simulate(&file, &Costs::MAIX2027).expect("a time");
-
-        let mut simulator = Simulator::new(&module);
-        // Each pass runs one choice of the commands, with its own weights. Each command uses the
-        // output of the last one.
-        let weight = |choice: usize, kernel: usize, i: usize| (i % 7 + 10 * kernel + choice) as f32;
-        // The second turn starts after a pass with all commands.
-        let choices = 1usize << count;
-        let passes = 2 * choices;
-        let next = commands.next.expect("the address of the next command");
-        let record = 4 * u64::from(commands.words);
-        let records: Vec<u64> = (0..passes).map(|_| simulator.alloc(record)).collect();
-        let mut x = simulator.alloc(4 * VALUES as u64);
-        simulator.write(x, &bytes(&vec![0.0; VALUES]));
-        let mut want = vec![0.0f32; VALUES];
-        let mut first = Vec::new();
-        for pass in 0..passes {
-            let choice = pass % choices;
-            let mut words = vec![0u32; commands.words as usize];
-            (words[0], words[1]) = (1, u32::from(pass + 1 < passes));
-            let mut set_address = |at: u32, address: u64| {
-                let row = address / ADDRESS_UNIT;
-                words[at as usize] = row as u32;
-                words[at as usize + 1] = (row >> 32) as u32;
-            };
-            set_address(next, records[(pass + 1) % passes]);
-            let mut selected: Vec<u32> = Vec::new();
-            for (kernel, command) in commands.commands.iter().enumerate() {
-                if choice >> kernel & 1 == 0 {
-                    continue;
-                }
-                let y = simulator.alloc(4 * VALUES as u64);
-                let w = simulator.alloc(4 * VALUES as u64);
-                let data: Vec<f32> = (0..VALUES).map(|i| weight(choice, kernel, i)).collect();
-                simulator.write(w, &bytes(&data));
-                let rows = [x, w, y, 0].map(|address| address / ADDRESS_UNIT);
-                let table = simulator.alloc(8 * u64::from(command.rows));
-                simulator.write(table, &rows.map(u64::to_le_bytes).concat());
-                set_address(command.table, table);
-                selected.extend(&command.select);
-                for (i, value) in want.iter_mut().enumerate() {
-                    *value = weight(choice, kernel, i) - *value;
-                }
-                x = y;
-            }
-            for word in selected {
-                words[word as usize] = 1;
-            }
-            let words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            simulator.write(records[pass], &words);
-            first = match pass {
-                0 => words,
-                _ => first,
-            };
-        }
-        simulator.set("command", &first);
-        simulator.run();
-        assert_eq!(simulator.read(x, 4 * VALUES), bytes(&want), "{settings:?}");
+        check_passes(&module, &commands, settings);
     }
+}
+
+/// The data of each pass is correct.
+fn check_passes(module: &Module, commands: &Commands, settings: &[&str]) {
+    const VALUES: usize = 128 * 16;
+    let bytes =
+        |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let count = commands.commands.len();
+    let mut simulator = Simulator::new(module);
+    // Each pass runs one choice of the commands, with its own weights. Each command uses the
+    // output of the last one.
+    let weight = |choice: usize, kernel: usize, i: usize| (i % 7 + 10 * kernel + choice) as f32;
+    // The second turn starts after a pass with all commands.
+    let choices = 1usize << count;
+    let passes = 2 * choices;
+    let next = commands.next.expect("the address of the next command");
+    let record = 4 * u64::from(commands.words);
+    let records: Vec<u64> = (0..passes).map(|_| simulator.alloc(record)).collect();
+    let mut x = simulator.alloc(4 * VALUES as u64);
+    simulator.write(x, &bytes(&vec![0.0; VALUES]));
+    let mut want = vec![0.0f32; VALUES];
+    let mut first = Vec::new();
+    for pass in 0..passes {
+        let choice = pass % choices;
+        let mut words = vec![0u32; commands.words as usize];
+        (words[0], words[1]) = (1, u32::from(pass + 1 < passes));
+        let mut set_address = |at: u32, address: u64| {
+            let row = address / ADDRESS_UNIT;
+            words[at as usize] = row as u32;
+            words[at as usize + 1] = (row >> 32) as u32;
+        };
+        set_address(next, records[(pass + 1) % passes]);
+        let mut selected: Vec<u32> = Vec::new();
+        for (kernel, command) in commands.commands.iter().enumerate() {
+            if choice >> kernel & 1 == 0 {
+                continue;
+            }
+            let y = simulator.alloc(4 * VALUES as u64);
+            let w = simulator.alloc(4 * VALUES as u64);
+            let data: Vec<f32> = (0..VALUES).map(|i| weight(choice, kernel, i)).collect();
+            simulator.write(w, &bytes(&data));
+            let rows = [x, w, y, 0].map(|address| address / ADDRESS_UNIT);
+            let table = simulator.alloc(8 * u64::from(command.rows));
+            simulator.write(table, &rows.map(u64::to_le_bytes).concat());
+            set_address(command.table, table);
+            selected.extend(&command.select);
+            for (i, value) in want.iter_mut().enumerate() {
+                *value = weight(choice, kernel, i) - *value;
+            }
+            x = y;
+        }
+        for word in selected {
+            words[word as usize] = 1;
+        }
+        let words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        simulator.write(records[pass], &words);
+        first = match pass {
+            0 => words,
+            _ => first,
+        };
+    }
+    simulator.set("command", &first);
+    simulator.run();
+    assert_eq!(simulator.read(x, 4 * VALUES), bytes(&want), "{settings:?}");
+}
+
+/// Commands that copy their own microcode, with loads for the next commands.
+fn early_loads() -> (Module, Commands) {
+    let kernel = SUBTRACT.replace("parts = 1", "parts = 32");
+    let kernel = Source::parse(&kernel).expect("a source");
+    let block = Source::resident("k", &[&kernel; 4]).expect("a source");
+    let settings = ["command_chain=1", "command_ahead=65536"];
+    let module = block.module(&settings).expect("a module");
+    (module, block.commands(&settings).expect("commands"))
+}
+
+#[test]
+fn one_copy_has_the_microcode_of_a_segment_and_its_early_loads() {
+    let (module, _) = early_loads();
+    let mut early = 0;
+    for code in module.cores.iter().flat_map(|core| &core.code) {
+        let is_early = |s: &StreamCode| s.label.contains(".ahead");
+        if code.streams.iter().any(is_early) {
+            assert!(!is_early(&code.streams[0]), "{}", code.name);
+            early += 1;
+        }
+    }
+    assert!(early > 0, "no early loads");
+}
+
+#[test]
+#[should_panic(expected = "does not wait for a write of the microcode copy of program 0")]
+fn early_loads_need_their_microcode_first() {
+    let (mut module, commands) = early_loads();
+    let wait = Inst::wait_idle(1);
+    let programs = module.cores.iter_mut().flat_map(|core| &mut core.programs);
+    for statement in programs.flat_map(|program| &mut program.statements) {
+        if statement.inst == wait {
+            statement.inst = Inst::nop();
+        }
+    }
+    check_passes(&module, &commands, &[]);
 }

@@ -1331,26 +1331,13 @@ impl ProgramCode<'_> {
         statements
     }
 
-    /// Copy the microcode of loads, and load the table of addresses.
-    fn start_ahead(&self, loads: &AheadCode) -> Vec<Statement> {
-        let mut statements = Vec::new();
-        if !self.stays {
-            // The copy for the next segment can be on its way.
-            statements.push(Inst::wait_idle(WAIT_IDMA).into());
-            statements.extend(copy(&loads.code));
-            statements.push(Inst::wait_idle(WAIT_IDMA).into());
-        }
-        statements.extend(self.start_next(loads.table()));
-        statements
-    }
-
     /// Load data of the command after this one, if it runs. `next` is its first segment then.
     fn load_near(&self, segment: usize, next: usize, ahead: &Ahead) -> Vec<Statement> {
         let (not_ahead, have) = (format!("not_ahead{segment}"), format!("have{segment}"));
         let mut statements = self.test_ahead(&ahead.words, &not_ahead);
         let copy_next = !self.stays && self.early[segment];
         if let (IO, Some(loads)) = (self.vnpu, &self.segments[segment].ahead) {
-            statements.extend(self.start_ahead(loads));
+            statements.extend(self.start_next(loads.table()));
             if copy_next {
                 statements.extend(self.copy_segment(next));
             }
@@ -1379,7 +1366,7 @@ impl ProgramCode<'_> {
         if self.vnpu == IO {
             let set = Inst::add(AddType::SetImm, far_gpr(ahead), 0, ahead.command);
             statements.push(set.into());
-            statements.extend(self.start_ahead(loads));
+            statements.extend(self.start_next(loads.table()));
             statements.extend(self.start_next(loads.far()));
         }
         statements.push(with_label(Inst::nop(), not_far));
@@ -1390,7 +1377,11 @@ impl ProgramCode<'_> {
     /// compute units continue with the jobs of this segment.
     fn run_streams(&self, segment: usize) -> Vec<Statement> {
         let streams = self.sections(segment).iter().flat_map(|s| &s.streams);
-        let streams: Vec<StreamCode> = streams.cloned().collect();
+        let own = match self.vnpu {
+            IO => self.segments[segment].own,
+            _ => usize::MAX,
+        };
+        let streams: Vec<StreamCode> = streams.take(own).cloned().collect();
         let near = self.ahead_in(segment);
         let far = self.far.get(&segment).map_or(&[][..], Vec::as_slice);
         if near.is_none() && far.is_empty() {
@@ -1437,9 +1428,7 @@ fn program(code: &ProgramCode) -> Program {
     let count = code.segments.len();
     if code.stays {
         for segment in 0..count {
-            let ahead = code.segments[segment].ahead_sections();
-            let ahead = ahead.filter(|_| code.vnpu == IO);
-            for section in code.sections(segment).iter().chain(ahead) {
+            for section in code.sections(segment) {
                 statements.extend(copy(section));
                 statements.push(Inst::wait_idle(WAIT_IDMA).into());
             }
@@ -1529,18 +1518,21 @@ fn program(code: &ProgramCode) -> Program {
 
 /// Microcode of one segment.
 struct Segment {
+    /// The streams of the segment, then the loads for other commands. One copy gets them all.
     io: Vec<Code>,
     compute: Vec<Code>,
     /// The IO streams from this one have only the stores at the end of the segment.
     stores: usize,
+    /// The IO streams from this one have the loads for other commands.
+    own: usize,
     /// Loads for the next command, and far loads for other commands after it.
     ahead: Option<AheadCode>,
     far: Vec<AheadCode>,
 }
 
-/// IO microcode that loads data of a command before it starts.
+/// IO streams that load data of a command before it starts.
 struct AheadCode {
-    code: Code,
+    streams: Vec<StreamCode>,
     /// The streams are the load of the table of addresses, then the far loads from `far`, then
     /// the other loads from `near`.
     far: usize,
@@ -1549,19 +1541,12 @@ struct AheadCode {
 
 impl Segment {
     fn sections(&self) -> impl Iterator<Item = &Code> {
-        let io = self.io.iter().chain(self.ahead_sections());
-        io.chain(&self.compute)
-    }
-
-    fn ahead_sections(&self) -> impl Iterator<Item = &Code> {
-        self.ahead.iter().chain(&self.far).map(|ahead| &ahead.code)
+        self.io.iter().chain(&self.compute)
     }
 
     /// Put the microcode at an OCM address. Gives the address after it.
     fn set_place(&mut self, mut next: u32) -> u32 {
-        let ahead = self.ahead.iter_mut().chain(&mut self.far);
-        let ahead = ahead.map(|ahead| &mut ahead.code);
-        for code in self.io.iter_mut().chain(ahead).chain(&mut self.compute) {
+        for code in self.io.iter_mut().chain(&mut self.compute) {
             code.ocm = vec![next];
             next += code_bytes(code);
         }
@@ -1610,12 +1595,7 @@ fn free_loads(loads: &[(EuId, Job)], label: &str) -> Result<Vec<StreamCode>, Str
 }
 
 impl AheadCode {
-    fn new(
-        ahead: &Ahead,
-        near: &[(EuId, Job)],
-        name: String,
-        stored: bool,
-    ) -> Result<Self, String> {
+    fn new(ahead: &Ahead, near: &[(EuId, Job)], name: &str) -> Result<Self, String> {
         let table = std::slice::from_ref(&ahead.table);
         let mut streams = free_loads(table, &format!("{name}.table"))?;
         let far = streams.len();
@@ -1623,27 +1603,22 @@ impl AheadCode {
         let near_at = streams.len();
         streams.extend(free_loads(near, &format!("{name}.near"))?);
         Ok(Self {
-            code: Code {
-                name: format!("{name}.0"),
-                ocm: Vec::new(),
-                stored,
-                streams,
-            },
+            streams,
             far,
             near: near_at,
         })
     }
 
     fn table(&self) -> &[StreamCode] {
-        &self.code.streams[..self.far]
+        &self.streams[..self.far]
     }
 
     fn far(&self) -> &[StreamCode] {
-        &self.code.streams[self.far..self.near]
+        &self.streams[self.far..self.near]
     }
 
     fn near(&self) -> &[StreamCode] {
-        &self.code.streams[self.near..]
+        &self.streams[self.near..]
     }
 }
 
@@ -1673,13 +1648,15 @@ impl Scheduler {
         Ok(out)
     }
 
-    /// Take the streams of the segment `index`. `loads` are its first IO streams. The counts of
-    /// completed writes continue.
+    /// Take the streams of the segment `index`. `loads` are its first IO streams, and `ahead` and
+    /// `far` its last ones. The counts of completed writes continue.
     fn end_segment(
         &mut self,
         index: usize,
         stored: bool,
         loads: Vec<StreamCode>,
+        ahead: Option<AheadCode>,
+        far: Vec<AheadCode>,
     ) -> Result<Segment, String> {
         let mut compute = Vec::new();
         let stores = loads.len();
@@ -1694,14 +1671,18 @@ impl Scheduler {
             let streams = std::mem::replace(&mut unit.streams, new_streams());
             out.extend(unit_streams(eu, &streams, &index.to_string())?);
         }
+        let own = io.len();
+        let others = ahead.iter().chain(&far);
+        io.extend(others.flat_map(|loads| loads.streams.iter().cloned()));
         // The next segment has new streams.
         self.uses.values_mut().for_each(|uses| uses.fixed = false);
         Ok(Segment {
             io: section(&format!("io{index}"), io, stored),
             compute: section(&format!("compute{index}"), compute, stored),
             stores,
-            ahead: None,
-            far: Vec::new(),
+            own,
+            ahead,
+            far,
         })
     }
 }
@@ -1787,17 +1768,11 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
         if stores_at == Some(jobs.len()) {
             first = scheduler.end_loads(index)?;
         }
-        let mut segment = scheduler.end_segment(index, kernel.stored(), first)?;
-        if let Some(loads) = loads {
-            let name = format!("ahead{index}");
-            segment.ahead = Some(AheadCode::new(loads, &loads.loads, name, kernel.stored())?);
-        }
-        for key in far {
-            let name = format!("far{index}.{key}");
-            let loads = AheadCode::new(&ahead[key], &[], name, kernel.stored())?;
-            segment.far.push(loads);
-        }
-        segments.push(segment);
+        let near = loads.map(|l| AheadCode::new(l, &l.loads, &format!("ahead{index}")));
+        let far = far.iter();
+        let far = far.map(|key| AheadCode::new(&ahead[key], &[], &format!("far{index}.{key}")));
+        let (near, far) = (near.transpose()?, far.collect::<Result<_, _>>()?);
+        segments.push(scheduler.end_segment(index, kernel.stored(), first, near, far)?);
         if ahead.contains_key(&index) {
             scheduler.dram_bytes = dram_bytes;
         }
@@ -1880,8 +1855,6 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
     let mut code = Vec::new();
     for segment in segments {
         code.extend(segment.io);
-        let ahead = segment.ahead.into_iter().chain(segment.far);
-        code.extend(ahead.map(|ahead| ahead.code));
         code.extend(segment.compute);
     }
     Ok(Core { code, programs })
