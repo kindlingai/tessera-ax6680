@@ -13,6 +13,7 @@ use npu_tinyc::isa::{AddType, Decoded, EuId, Inst, SyncOp};
 use npu_tinyc::regs::{conv_core, unit};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::sync::Arc;
 
 /// Predicted time of one kernel.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,12 +35,15 @@ const SELECTED_ROWS_STREAM: usize = 0;
 /// The compiler keeps 0 in this register, so a branch on it always occurs.
 const ZERO_GPR: u8 = 63;
 
+/// OCM address and contents of a microcode copy.
+type Microcode = (usize, Arc<[u8]>);
+
 /// Instructions of one dispatcher program and the microcode that it copies to OCM.
 #[derive(Clone, Debug, Default)]
 struct Source {
-    insts: Vec<Decoded>,
-    /// OCM address and contents, by the index of the instruction that starts the copy.
-    copies: HashMap<usize, (usize, Vec<u8>)>,
+    insts: Arc<Vec<Decoded>>,
+    /// By the index of the instruction that starts the copy.
+    copies: Arc<HashMap<usize, Microcode>>,
     /// The branches of a run that are not done. Without a run, the model selects the path.
     branches: Option<VecDeque<bool>>,
 }
@@ -75,6 +79,7 @@ enum Event {
     DramDone(u64),
 }
 
+#[derive(Clone)]
 struct Timed {
     time: f64,
     order: u64,
@@ -127,6 +132,7 @@ enum StreamState {
     Blocked(Action),
 }
 
+#[derive(Clone)]
 struct Slot {
     port: Port,
     stream: Stream,
@@ -135,6 +141,7 @@ struct Slot {
 }
 
 /// A job, split where a transfer ends.
+#[derive(Clone)]
 struct ActiveJob {
     job: Job,
     /// Beats left on each port.
@@ -157,12 +164,13 @@ enum Part {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Lane {
     queue: VecDeque<Job>,
     active: Option<ActiveJob>,
 }
 
+#[derive(Clone)]
 struct Unit {
     kind: UnitKind,
     slots: Vec<Slot>,
@@ -263,6 +271,7 @@ enum DispatcherState {
     Exited,
 }
 
+#[derive(Clone)]
 struct Dispatcher {
     source: Source,
     pc: usize,
@@ -280,14 +289,30 @@ struct Dispatcher {
     goes_back: bool,
 }
 
+impl Dispatcher {
+    /// Whether the next instruction can go back to the start of an `until` segment.
+    fn ends_pass(&self) -> bool {
+        let Some(Decoded::BranchZ { gpr, imm }) = self.source.insts.get(self.pc) else {
+            return false;
+        };
+        let model_selects = self.source.branches.is_none() && *gpr != ZERO_GPR;
+        model_selects && runs_again(&self.source.insts, self.pc + *imm as usize)
+    }
+}
+
+#[derive(Clone)]
 struct Core {
     sync: HashMap<u16, u16>,
     programs: Vec<Dispatcher>,
     done: f64,
 }
 
+#[derive(Clone)]
 struct Engine<'a> {
     costs: &'a Costs,
+    /// The runs that are still the same: the position of the report, and the passes of each
+    /// `until` segment.
+    runs: Vec<(usize, f64)>,
     buffers: usize,
     now: f64,
     order: u64,
@@ -305,15 +330,33 @@ struct Engine<'a> {
 /// Predict the time of an `.axmodel` kernel. All optional parts run, and each `until` segment
 /// runs `Costs::until_passes` times.
 pub fn simulate(axmodel: &[u8], costs: &Costs) -> Result<Report, String> {
-    predict(axmodel, costs, None)
+    run_once(read_programs(axmodel, None)?, costs)
+}
+
+/// As `simulate`, for each number in `passes` in place of `Costs::until_passes`. The work before
+/// the first different pass is done one time.
+pub fn simulate_passes(
+    axmodel: &[u8],
+    costs: &Costs,
+    passes: &[f64],
+) -> Result<Vec<Report>, String> {
+    run(read_programs(axmodel, None)?, costs, passes)
 }
 
 /// Predict the time of a run of an `.axmodel` kernel that took these branches.
 pub fn simulate_path(axmodel: &[u8], costs: &Costs, branches: &Branches) -> Result<Report, String> {
-    predict(axmodel, costs, Some(branches))
+    run_once(read_programs(axmodel, Some(branches))?, costs)
 }
 
-fn predict(axmodel: &[u8], costs: &Costs, path: Option<&Branches>) -> Result<Report, String> {
+/// What the timing model uses of a kernel.
+#[derive(Clone, Debug)]
+struct Programs {
+    cores: Vec<Vec<Source>>,
+    /// Buffers that the runtime gives to the kernel.
+    buffers: usize,
+}
+
+fn read_programs(axmodel: &[u8], path: Option<&Branches>) -> Result<Programs, String> {
     if has_link_programs(axmodel)? {
         return Err("a kernel with C2C programs has no timing model".to_string());
     }
@@ -331,30 +374,51 @@ fn predict(axmodel: &[u8], costs: &Costs, path: Option<&Branches>) -> Result<Rep
             };
             let mut copies = HashMap::new();
             for chunk in program.chunks {
-                copies.insert(chunk.start_inst, (chunk.dst, chunk.raw));
+                copies.insert(chunk.start_inst, (chunk.dst, chunk.raw.into()));
             }
             sources.push(Source {
-                insts: program.insts,
-                copies,
+                insts: Arc::new(program.insts),
+                copies: Arc::new(copies),
                 branches,
             });
         }
         cores.push(sources);
     }
-    run(cores, count_buffers(axmodel)?, costs)
+    Ok(Programs {
+        cores,
+        buffers: count_buffers(axmodel)?,
+    })
 }
 
-fn run(cores: Vec<Vec<Source>>, buffers: usize, costs: &Costs) -> Result<Report, String> {
-    let mut engine = Engine::new(cores, buffers, costs);
-    engine.run()?;
-    Ok(engine.report())
+fn run_once(programs: Programs, costs: &Costs) -> Result<Report, String> {
+    let mut reports = run(programs, costs, &[costs.until_passes])?;
+    Ok(reports.remove(0))
+}
+
+/// One report for each number of passes.
+fn run(programs: Programs, costs: &Costs, passes: &[f64]) -> Result<Vec<Report>, String> {
+    let mut reports = vec![None; passes.len()];
+    let mut engines = Vec::new();
+    if !passes.is_empty() {
+        engines.push(Engine::new(programs, costs, passes));
+    }
+    while let Some(mut engine) = engines.pop() {
+        engine.run(&mut engines)?;
+        let report = engine.report();
+        for (index, _) in engine.runs {
+            reports[index] = Some(report.clone());
+        }
+    }
+    let all = reports.into_iter();
+    Ok(all.map(|r| r.expect("each run has an end")).collect())
 }
 
 impl<'a> Engine<'a> {
-    fn new(cores: Vec<Vec<Source>>, buffers: usize, costs: &'a Costs) -> Self {
+    fn new(programs: Programs, costs: &'a Costs, passes: &[f64]) -> Self {
         let mut engine = Self {
             costs,
-            buffers,
+            runs: passes.iter().copied().enumerate().collect(),
+            buffers: programs.buffers,
             now: 0.0,
             order: 0,
             events: BinaryHeap::new(),
@@ -364,7 +428,7 @@ impl<'a> Engine<'a> {
             dram: Dram::new(costs.dram_bytes),
             dram_generation: 0,
         };
-        for (core, programs) in cores.into_iter().enumerate() {
+        for (core, programs) in programs.cores.into_iter().enumerate() {
             let mut dispatchers = Vec::new();
             for (program, source) in programs.into_iter().enumerate() {
                 dispatchers.push(Dispatcher {
@@ -406,11 +470,35 @@ impl<'a> Engine<'a> {
             .expect("a stream or job exists only in a unit that exists")
     }
 
-    fn run(&mut self) -> Result<(), String> {
-        while let Some(Timed { time, event, .. }) = self.events.pop() {
-            self.now = time;
-            match event {
+    /// Separate the runs that do not go back at the next instruction of a program, if others go
+    /// back. They start again at `event`, which is that instruction.
+    fn split(&mut self, core: usize, program: usize, event: &Timed) -> Option<Self> {
+        if self.runs.len() < 2 {
+            return None;
+        }
+        let dispatcher = &self.cores[core].programs[program];
+        if !dispatcher.ends_pass() {
+            return None;
+        }
+        let done = f64::from(dispatcher.passes + 1);
+        let (back, out): (Vec<_>, Vec<_>) = self.runs.iter().partition(|(_, all)| done < *all);
+        if back.is_empty() || out.is_empty() {
+            return None;
+        }
+        self.runs = out;
+        let mut other = self.clone();
+        other.events.push(event.clone());
+        self.runs = back;
+        Some(other)
+    }
+
+    /// Run to the end of the kernel. Runs that separate go into `others`.
+    fn run(&mut self, others: &mut Vec<Self>) -> Result<(), String> {
+        while let Some(timed) = self.events.pop() {
+            self.now = timed.time;
+            match timed.event {
                 Event::Dispatcher { core, program } => {
+                    others.extend(self.split(core, program, &timed));
                     self.run_dispatcher(core, program)?;
                     self.settle(core)?;
                 }
@@ -421,7 +509,7 @@ impl<'a> Engine<'a> {
                 } => {
                     let dispatcher = &mut self.cores[core].programs[program];
                     let (dst, raw) = &dispatcher.source.copies[&copy];
-                    dispatcher.ocm.load(*dst, raw);
+                    dispatcher.ocm.load(*dst, raw.clone());
                     dispatcher.idma_active = false;
                     self.settle(core)?;
                 }
@@ -868,6 +956,8 @@ impl<'a> Engine<'a> {
         const GOES_OUT: &str = "a jump goes out of the program";
         let error = |pc: usize, e: String| format!("core {core} program {program} at {pc}: {e}");
         let (inst_cost, jump_cost) = (self.costs.inst, self.costs.jump);
+        // `split` left only runs that do the same here.
+        let until_passes = self.runs[0].1;
         let back_cost = self.costs.jump_back;
         let dispatcher = &mut self.cores[core].programs[program];
         let pc = dispatcher.pc;
@@ -957,7 +1047,7 @@ impl<'a> Engine<'a> {
                 let target = pc + imm as usize;
                 if runs_again(&dispatcher.source.insts, target) {
                     dispatcher.passes += 1;
-                    dispatcher.goes_back = f64::from(dispatcher.passes) < self.costs.until_passes;
+                    dispatcher.goes_back = f64::from(dispatcher.passes) < until_passes;
                     if dispatcher.goes_back {
                         dispatcher.pc = target;
                         cycles = jump_cost;
@@ -1188,16 +1278,21 @@ mod tests {
             microcode.extend(code);
         }
         dispatcher.extend([Inst::wait_idle(2), Inst::exit()]);
-        let mut source = Source::default();
-        for inst in dispatcher {
-            source.insts.push(inst.decode().expect("decode"));
-        }
-        source.copies.insert(0, (0, microcode));
+        let insts = dispatcher.iter().map(|inst| inst.decode().expect("decode"));
+        let mut source = Source {
+            insts: Arc::new(insts.collect()),
+            ..Source::default()
+        };
+        source.copies = Arc::new(HashMap::from([(0, (0, microcode.into()))]));
         source
     }
 
+    fn run_cores(cores: Vec<Vec<Source>>, costs: &Costs) -> Result<Report, String> {
+        run_once(Programs { cores, buffers: 0 }, costs)
+    }
+
     fn core_time(cores: Vec<Vec<Source>>, costs: &Costs) -> f64 {
-        run(cores, 0, costs).expect("run").core_cycles[0]
+        run_cores(cores, costs).expect("run").core_cycles[0]
     }
 
     #[test]
@@ -1217,7 +1312,7 @@ mod tests {
 
     #[test]
     fn a_stream_that_never_completes_is_an_error() {
-        let error = run(vec![vec![copy(100, 101)]], 0, &Costs::MAIX2027).expect_err("must stop");
+        let error = run_cores(vec![vec![copy(100, 101)]], &Costs::MAIX2027).expect_err("must stop");
         assert!(
             error.contains("unit 9 stream 3: transfer has 1 beats left"),
             "{error}"

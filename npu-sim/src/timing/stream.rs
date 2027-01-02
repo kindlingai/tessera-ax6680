@@ -5,16 +5,17 @@ use super::unit::{Regs, REG_START};
 use npu_tinyc::isa::{AddType, Decoded, SyncOp};
 use npu_tinyc::regs::system_dma;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// OCM contents that the simulator knows: the microcode chunks.
 #[derive(Clone, Debug, Default)]
 pub struct Ocm {
-    chunks: Vec<(usize, Vec<u8>)>,
+    chunks: Vec<(usize, Arc<[u8]>)>,
 }
 
 impl Ocm {
-    pub fn load(&mut self, dst: usize, raw: &[u8]) {
-        self.chunks.push((dst, raw.to_vec()));
+    pub fn load(&mut self, dst: usize, raw: Arc<[u8]>) {
+        self.chunks.push((dst, raw));
     }
 
     /// Bytes at an address. The last chunk that covers the address wins.

@@ -1,6 +1,6 @@
 //! The functions of the kernel language.
 use crate::simulator::{bf16, Simulator};
-use npu_sim::timing::{simulate, simulate_path, Costs};
+use npu_sim::timing::{simulate, simulate_passes, simulate_path, Costs};
 use npu_tinyc::asm::write_axmodel;
 use npu_tinyc::compile::Source;
 
@@ -598,6 +598,10 @@ segment until pass[3] {
         costs.set("until_passes", passes).expect("a cost");
         simulate(&axmodel, &costs).expect("a time").total
     };
+    let numbers = [3.0, 1.0, 2.0, 5.0, 2.5];
+    let together = simulate_passes(&axmodel, &Costs::MAIX2027, &numbers).expect("times");
+    let totals: Vec<f64> = together.iter().map(|report| report.total).collect();
+    assert_eq!(totals, numbers.map(time));
     let pass = time(2.0) - time(1.0);
     assert!(pass > Costs::MAIX2027.jump && ((time(5.0) - time(1.0)) / pass - 4.0).abs() < 0.1);
 
