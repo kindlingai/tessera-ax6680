@@ -16,7 +16,9 @@ const THREADS: usize = 96;
 const READS: usize = 4;
 /// The bytes of one entry of the tables.
 const GRAIN: usize = 2;
-const EPOCH_BITS: u32 = 24;
+/// The program of an access, and the number of its transfer there. 0 is no access.
+type Stamp = u64;
+const EPOCH_BITS: u32 = u32::BITS;
 /// The bytes of one entry of a page of stores to DRAM, and the entries of a page.
 pub const DRAM_BEAT: u64 = 32;
 const PAGE_BEATS: u64 = 128;
@@ -35,13 +37,16 @@ impl Clock {
         }
     }
 
-    fn includes(&self, access: u32) -> bool {
-        let epoch = access & ((1 << EPOCH_BITS) - 1);
-        access == 0 || self.0[thread_of(access)] >= epoch
+    fn includes(&self, access: Stamp) -> bool {
+        access == 0 || self.0[thread_of(access)] >= access as u32
+    }
+
+    fn stamp(&self, thread: usize) -> Stamp {
+        (thread as Stamp) << EPOCH_BITS | Stamp::from(self.0[thread])
     }
 }
 
-fn thread_of(access: u32) -> usize {
+fn thread_of(access: Stamp) -> usize {
     (access >> EPOCH_BITS) as usize
 }
 
@@ -58,10 +63,10 @@ pub struct Order {
     posts: HashMap<u32, Vec<(u16, Arc<Clock>)>>,
     /// The bytes of the table of DRAM pointers at address 0, which a kernel does not change.
     pointers: usize,
-    writes: Vec<u32>,
-    reads: Vec<[u32; READS]>,
+    writes: Vec<Stamp>,
+    reads: Vec<[Stamp; READS]>,
     /// The last store to each beat of DRAM, by page.
-    stores: HashMap<u64, [u32; PAGE_BEATS as usize]>,
+    stores: HashMap<u64, [Stamp; PAGE_BEATS as usize]>,
 }
 
 impl Order {
@@ -114,11 +119,10 @@ impl Order {
     /// Start a transfer of `thread`. Its accesses are new for all other programs.
     pub fn tick(&mut self, thread: usize) -> Result<(), String> {
         let epoch = &mut self.clocks[thread].0[thread];
-        *epoch += 1;
-        match *epoch >> EPOCH_BITS {
-            0 => Ok(()),
-            _ => Err("a stream has too many transfers for the order check".into()),
-        }
+        *epoch = epoch
+            .checked_add(1)
+            .ok_or("a stream has too many transfers for the order check")?;
+        Ok(())
     }
 
     /// A write to OCM. An SDMA unit can wait with a job that copies a pointer to its own address.
@@ -143,8 +147,8 @@ impl Order {
         bytes: &Range<usize>,
     ) -> Result<(), String> {
         let clock = &self.clocks[thread];
-        let this = (thread as u32) << EPOCH_BITS | clock.0[thread];
-        let fault = |at: usize, now: &str, before: &str, other: u32| {
+        let this = clock.stamp(thread);
+        let fault = |at: usize, now: &str, before: &str, other: Stamp| {
             Err(format!(
                 "a {now} at {:#x} does not wait for a {before} of {}",
                 at * GRAIN,
@@ -179,7 +183,7 @@ impl Order {
 /// A beat of DRAM with an earlier store that can come after the transfer.
 pub struct Conflict {
     pub address: u64,
-    store: u32,
+    store: Stamp,
 }
 
 impl Conflict {
@@ -199,7 +203,7 @@ impl Order {
         ranges: &[protocol::Range],
     ) -> Vec<Conflict> {
         let clock = &self.clocks[thread];
-        let this = (thread as u32) << EPOCH_BITS | clock.0[thread];
+        let this = clock.stamp(thread);
         let mut conflicts = Vec::new();
         for range in ranges {
             // Two stores can share the beat at the end of a range.
@@ -260,5 +264,24 @@ fn thread_name(thread: usize) -> String {
             let unit = super::chip::eu_name((thread / SLOTS) as u8);
             format!("{unit} stream {}", thread % SLOTS)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_stream_keeps_its_order() {
+        const LONG: u32 = 1 << 30;
+        let mut order = Order::new(64, 0);
+        order.clock(1).0[1] = LONG;
+        order.tick(1).expect("a transfer");
+        let bytes = 0..8;
+        order.access(1, Access::Write, &bytes).expect("a write");
+        let error = order.access(2, Access::Read, &bytes);
+        assert!(error.is_err_and(|e| e.contains("does not wait for a write of")));
+        order.follow(2, 1);
+        order.access(2, Access::Read, &bytes).expect("a read");
     }
 }
