@@ -1,7 +1,7 @@
 //! Kernels in the kernel language.
 use npu_sim::timing::{simulate, Costs};
-use npu_tinyc::asm::{print, write_axmodel, Module};
-use npu_tinyc::axmodel::{core_programs, find_core_streams};
+use npu_tinyc::asm::{print, read_image, write_axmodel, Module};
+use npu_tinyc::axmodel::{core_programs, find_core_streams, find_dot_neu_span};
 use npu_tinyc::compile::{flatten, FloatType, Format, MatMul, Source};
 use npu_tinyc::isa::Decoded;
 use std::collections::HashSet;
@@ -87,6 +87,25 @@ resident {
         let report = simulate(&axmodel, &costs).expect("a time");
         let ratio = (report.total - report.launch) / 1e3 / measured;
         assert!((ratio - 1.0).abs() < 0.07, "{rows} rows: {ratio}");
+    }
+}
+
+/// A run records its branches in the order of the image, and the time model uses them by position.
+#[test]
+fn the_programs_of_a_core_have_the_order_of_the_image() {
+    let module = matmul_nvfp4().module(&SIZES).expect("a module");
+    let axmodel = write_axmodel(&module).expect("a kernel");
+    let span = find_dot_neu_span(&axmodel).expect("a kernel");
+    let image = read_image(&axmodel[span.offset..span.offset + span.len]).expect("an image");
+    let cores = find_core_streams(&axmodel).expect("the cores");
+    assert_eq!(cores.len(), image.cores.len());
+    for (core, image) in cores.iter().zip(&image.cores) {
+        let programs = core_programs(&axmodel, core).expect("the programs");
+        assert_eq!(programs.len(), image.programs.len());
+        for (program, words) in programs.iter().zip(&image.programs) {
+            let insts: Result<Vec<_>, _> = words.iter().map(|word| word.decode()).collect();
+            assert_eq!(Ok(&program.insts), insts.as_ref());
+        }
     }
 }
 
