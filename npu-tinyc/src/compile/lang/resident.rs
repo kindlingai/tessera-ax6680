@@ -294,6 +294,10 @@ impl Machine<'_> {
         if most_ahead > 0 && !(merge && early) {
             return Err("command_ahead needs command_merge = 1 and early_copy = 1".into());
         }
+        let far = self.far_bytes(count)?;
+        if most_ahead == 0 && far.iter().any(|&bytes| bytes > 0) {
+            return Err("command_far needs command_ahead".into());
+        }
         let commands = match self.commands {
             Some(commands) => commands.clone(),
             None => {
@@ -334,7 +338,7 @@ impl Machine<'_> {
                         machine
                             .kernel
                             .set_reversed(!tables.is_empty() && at % 2 == 1);
-                        ran.push(machine.run_command(one, command, merge, tables.get(at))?);
+                        ran.push(machine.run_command(at, one, command, merge, tables.get(at))?);
                     }
                     machine.kernel.set_reversed(false);
                     Ok(())
@@ -345,7 +349,7 @@ impl Machine<'_> {
                 }
             }
             if most_ahead > 0 {
-                self.kernel.load_ahead(&ran, most_ahead);
+                self.kernel.load_ahead(&ran, most_ahead, &far);
             }
         }
         if self.module.is_some() {
@@ -369,6 +373,7 @@ impl Machine<'_> {
 
     fn run_command(
         &mut self,
+        position: usize,
         selected: &Selected,
         command: &Command,
         merge: bool,
@@ -426,11 +431,39 @@ impl Machine<'_> {
             machine.channels.end_command(&positions, command.table)
         })?;
         Ok(CommandSegments {
+            position: i32::try_from(position).map_err(|_| "too many commands")?,
             segments: first..self.kernel.segments().len(),
             words,
             table: loaded.ok_or("the command has no table")?,
             fixed,
         })
+    }
+
+    /// The value of `command_far` for each command: one number for all, or a list.
+    fn far_bytes(&mut self, count: u32) -> Result<Vec<u32>> {
+        const NAME: &str = "command_far";
+        if !matches!(self.definitions.get(NAME), Some(Value::List(_))) {
+            let bytes = self.block_param(NAME, 0, 0..=OCM_END)?;
+            return Ok(vec![bytes; count as usize]);
+        }
+        let zero = Expr {
+            kind: ExprKind::Int(0),
+        };
+        let zeros = Expr {
+            kind: ExprKind::List(vec![zero; count as usize]),
+        };
+        self.param(NAME, &zeros, &Domain::Any)?;
+        let Some(Value::List(values)) = self.find(NAME) else {
+            return Err(format!("{NAME} is not a list"));
+        };
+        let most = OCM_END as f32;
+        let is_size = |value: &f32| value.fract() == 0.0 && (0.0..=most).contains(value);
+        if !values.iter().all(is_size) {
+            return Err(format!(
+                "{NAME} has a number that is not from 0 to {OCM_END}"
+            ));
+        }
+        Ok(values.iter().map(|&value| value as u32).collect())
     }
 
     /// A parameter of the block. The default of `command_group` gives the smallest number of

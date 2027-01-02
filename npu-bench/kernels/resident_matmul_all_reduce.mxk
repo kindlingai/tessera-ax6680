@@ -4,6 +4,8 @@
 #   -D command_merge=0   load the addresses of a command in a segment of their own
 # `-D command_ahead=65536` loads up to 65536 bytes for each unit before the command starts. This is
 # for constants and for inputs that no command writes, such as `fixed input w fp4[64, 512]`.
+# `-D command_far=65536` loads more of them one command earlier. A list has one number for each
+# command.
 kernel resident_matmul_all_reduce
 
 param n_cores = 4 in [1, 4]

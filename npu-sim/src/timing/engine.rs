@@ -902,7 +902,8 @@ impl<'a> Engine<'a> {
                 imm,
             } => {
                 // Only loops use the other types, for counts that the model does not need.
-                if kind == AddType::SetGprAndImm as u8 {
+                let known = [AddType::SetImm as u8, AddType::SetGprAndImm as u8];
+                if known.contains(&kind) {
                     let gprs = &mut dispatcher.gprs;
                     gprs.add(kind, gpr_x, gpr_y, imm)
                         .map_err(|e| error(pc, e))?;
@@ -949,7 +950,9 @@ impl<'a> Engine<'a> {
                     cycles = if back { back_cost } else { jump_cost };
                 }
             }
-            Decoded::BranchZ { gpr: ZERO_GPR, imm } => {
+            Decoded::BranchZ { gpr, imm }
+                if gpr == ZERO_GPR || dispatcher.gprs.get(gpr) == Some(0) =>
+            {
                 dispatcher.pc = pc + imm as usize;
                 cycles = jump_cost;
             }

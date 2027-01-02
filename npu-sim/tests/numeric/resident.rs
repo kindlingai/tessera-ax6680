@@ -1,7 +1,8 @@
 //! Resident blocks of the kernel language.
 use crate::simulator::{bf16, Simulator};
 use npu_sim::exec::ADDRESS_UNIT;
-use npu_tinyc::asm::{pointer_names, print, PARAMS};
+use npu_sim::timing::{simulate, Costs};
+use npu_tinyc::asm::{pointer_names, print, write_axmodel, PARAMS};
 use npu_tinyc::compile::Source;
 use npu_tinyc::isa::Decoded;
 use npu_tinyc::regs::system_dma;
@@ -267,16 +268,20 @@ fn the_kernel_starts_the_next_command() {
 }
 
 /// `y = w - x`. Each part has jobs of its own. No kernel writes `w`, so its load can run during
-/// the command before.
+/// the command before. `gap` moves the tensors to OCM that a command without it does not use.
 const SUBTRACT: &str = "kernel subtract
 param n_cores = 4 in [1, 4]
 param parts = 1 in [1, 32]
+param gap = 0 in 0..=131072
 cores n_cores
 program_bytes 8192
 input x fp32[128, 16]
 fixed input w fp32[128, 16]
 output y fp32[128, 16]
 segment {
+    if gap > 0 {
+        buffer unused fp32[gap, 16]
+    }
     let rows = 128 / cores / parts
     for part in 0..parts {
         let own = (core * parts + part) * rows..+rows
@@ -292,12 +297,21 @@ segment {
 #[test]
 fn each_choice_of_commands_gives_the_data_of_the_commands_in_turn() {
     let one_core = SUBTRACT.replace("n_cores = 4", "n_cores = 1");
-    check_choices([SUBTRACT, SUBTRACT, &one_core, SUBTRACT]);
+    let gap = |text: &str, rows: u32| text.replace("gap = 0", &format!("gap = {rows}"));
+    check_choices([SUBTRACT, SUBTRACT, &one_core, &gap(SUBTRACT, 256)], true);
     // One core has no exchange between the commands.
-    check_choices([&one_core; 4]);
+    let after = gap(&one_core, 256);
+    check_choices([&one_core, &one_core, &after, &after], true);
     // The microcode of all commands does not fit in OCM, so each command copies its own.
     let large = SUBTRACT.replace("parts = 1", "parts = 32");
-    check_choices([&large; 4]);
+    let after_large = gap(&large, 256);
+    check_choices([&large, &large, &after_large, &after_large], true);
+    // The place of `w` is the place of `c` two commands before.
+    let same = gap(&one_core, 128);
+    check_choices([&one_core, &one_core, &same, &same], false);
+    // The place of `w` in the last command is the place of `c` in the command before.
+    let full = gap(&one_core, 112_976);
+    check_choices([&one_core, &one_core, &full, &after], false);
 }
 
 #[test]
@@ -312,11 +326,12 @@ fn one_core_can_have_a_segment_before_the_first_exchange() {
         [&SUBTRACT[..body], &first, &SUBTRACT[body..]].concat()
     });
     let [a, b, c, d] = texts.each_ref().map(String::as_str);
-    check_choices([a, b, c, d]);
-    check_choices([a, SUBTRACT, d, SUBTRACT]);
+    check_choices([a, b, c, d], false);
+    check_choices([a, SUBTRACT, d, SUBTRACT], false);
 }
 
-fn check_choices(texts: [&str; 4]) {
+/// `far` shows that the data of a command can be in OCM from two commands before.
+fn check_choices(texts: [&str; 4], far: bool) {
     const VALUES: usize = 128 * 16;
     let count = texts.len();
     let bytes =
@@ -325,13 +340,15 @@ fn check_choices(texts: [&str; 4]) {
     let block = Source::resident("k", &kernels.each_ref()).expect("a source");
     let mut all = HashSet::new();
     // The loads before a command are complete, in part, or not there.
-    let choices: [&[&str]; 6] = [
+    let choices: [&[&str]; 8] = [
         &[],
         &["command_merge=0"],
         &["early_copy=0"],
         &["early_copy=0", "command_merge=0"],
         &["command_ahead=65536"],
         &["command_ahead=512"],
+        &["command_ahead=512", "command_far=512"],
+        &["command_ahead=65536", "command_far=[0, 0, 256, 1024]"],
     ];
     for settings in choices {
         let definitions = [&["command_chain=1"], settings].concat();
@@ -339,22 +356,23 @@ fn check_choices(texts: [&str; 4]) {
         let module = block.module(&definitions).expect("a module");
         let text = print(&module).expect("a text");
         assert_eq!(npu_tinyc::asm::parse(&text).expect("a module"), module);
-        assert!(all.insert(text), "{settings:?} has no effect");
         let names = module.cores.iter().flat_map(|core| &core.code);
-        let loads = names.filter(|code| code.name.starts_with("ahead")).count();
-        let ahead = settings.iter().any(|s| s.starts_with("command_ahead"));
-        assert_eq!(loads > 0, ahead);
+        let names: Vec<_> = names.map(|code| code.name.as_str()).collect();
+        let is_set = |name| settings.iter().any(|s| s[8..].starts_with(name));
+        let has = |name| names.iter().any(|n| n.starts_with(name));
+        assert_eq!(has("ahead"), is_set("ahead"));
+        assert_eq!(has("far"), is_set("far") && far);
+        let has_effect = far || !is_set("far");
+        assert_eq!(all.insert(text), has_effect, "{settings:?}");
+
+        // The time model also finds a microcode copy that starts before the last one ends.
+        let file = write_axmodel(&module).expect("a file");
+        simulate(&file, &Costs::MAIX2027).expect("a time");
 
         let mut simulator = Simulator::new(&module);
-        let weights: Vec<u64> = (0..count)
-            .map(|kernel| {
-                let address = simulator.alloc(4 * VALUES as u64);
-                let data: Vec<f32> = (0..VALUES).map(|i| (i % 7 + 10 * kernel) as f32).collect();
-                simulator.write(address, &bytes(&data));
-                address
-            })
-            .collect();
-        // Each pass runs one choice of the commands. Each command uses the output of the last one.
+        // Each pass runs one choice of the commands, with its own weights. Each command uses the
+        // output of the last one.
+        let weight = |choice: usize, kernel: usize, i: usize| (i % 7 + 10 * kernel + choice) as f32;
         let passes = 1usize << count;
         let next = commands.next.expect("the address of the next command");
         let record = 4 * u64::from(commands.words);
@@ -378,13 +396,16 @@ fn check_choices(texts: [&str; 4]) {
                     continue;
                 }
                 let y = simulator.alloc(4 * VALUES as u64);
-                let rows = [x, weights[kernel], y, 0].map(|address| address / ADDRESS_UNIT);
+                let w = simulator.alloc(4 * VALUES as u64);
+                let data: Vec<f32> = (0..VALUES).map(|i| weight(choice, kernel, i)).collect();
+                simulator.write(w, &bytes(&data));
+                let rows = [x, w, y, 0].map(|address| address / ADDRESS_UNIT);
                 let table = simulator.alloc(8 * u64::from(command.rows));
                 simulator.write(table, &rows.map(u64::to_le_bytes).concat());
                 set_address(command.table, table);
                 selected.extend(&command.select);
                 for (i, value) in want.iter_mut().enumerate() {
-                    *value = (i % 7 + 10 * kernel) as f32 - *value;
+                    *value = weight(choice, kernel, i) - *value;
                 }
                 x = y;
             }

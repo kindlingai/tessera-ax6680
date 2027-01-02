@@ -3,6 +3,10 @@
 //! The SDMA units have no work between the last load of a command and its stores. The first loads
 //! of the next command can run there, if no kernel of the block writes their data, and if the last
 //! segment does not use their OCM. All other jobs of the next command wait as before.
+//!
+//! The far loads of a command run one command earlier, if no segment of the command between uses
+//! their OCM. The host can skip each command. Thus the command between loads the same data again
+//! if the far loads did not run.
 
 use super::footprint::Footprint;
 use super::kernel::{DramAddress, Job, Kernel, TensorId, View, Write};
@@ -13,6 +17,8 @@ use std::ops::Range;
 /// The segments of a command on one core.
 #[derive(Clone, Debug)]
 pub struct CommandSegments {
+    /// The position of the command in the block, from 0.
+    pub position: i32,
     pub segments: Range<usize>,
     /// OCM addresses of the 32-bit values that are not 0 if the command runs.
     pub words: Vec<u32>,
@@ -40,7 +46,11 @@ pub struct Ahead {
     pub words: Vec<u32>,
     /// The load of the table of addresses, which the other loads use.
     pub table: (EuId, Job),
+    /// Loads that can also run in the last segment of the command before that one.
+    pub far: Vec<(EuId, Job)>,
     pub loads: Vec<(EuId, Job)>,
+    /// The position of the command in the block. It is not 0.
+    pub command: i32,
 }
 
 impl Ahead {
@@ -114,7 +124,9 @@ impl Ahead {
         let ahead = Self {
             words: command.words.clone(),
             table: table?,
+            far: Vec::new(),
             loads,
+            command: command.position,
         };
         (!ahead.loads.is_empty()).then_some((ahead, rest))
     }
@@ -122,27 +134,73 @@ impl Ahead {
 
 impl Kernel {
     /// Let the first loads of each command run during the command before it, with at most `most`
-    /// bytes for each unit.
-    pub fn load_ahead(&mut self, commands: &[CommandSegments], most: u32) {
+    /// bytes for each unit. `far` has the same limit of each command for the loads that run one
+    /// command earlier. They come first.
+    pub fn load_ahead(&mut self, commands: &[CommandSegments], most: u32, far: &[u32]) {
+        let mut firsts = Vec::new();
         let mut all = Vec::new();
-        for pair in commands.windows(2) {
-            let [before, next] = pair else {
-                continue;
-            };
-            let (last, first) = (before.segments.end - 1, next.segments.start);
-            if before.segments.end != first
-                || !self.always_ends(&before.segments)
-                || !self.always_starts(&next.segments)
-            {
+        // The last segment of a command, and the first segment of the command that it loads for.
+        let mut hosts = Vec::new();
+        for (at, next) in commands.iter().enumerate().skip(1) {
+            let before = &commands[at - 1];
+            let first = next.segments.start;
+            if !self.can_load(before, next) {
                 continue;
             }
-            let busy = Footprint::of(&self.segments()[last]);
-            all.extend(Ahead::take(&self.segments()[first], next, &busy, most).map(|a| (first, a)));
+            let jobs = &self.segments()[first];
+            let mut early = None;
+            if at > 1 && self.can_load(&commands[at - 2], before) {
+                let host = commands[at - 2].segments.end - 1;
+                let busy = self.footprint(host..before.segments.end);
+                early = Ahead::take(jobs, next, &busy, far[at]).map(|taken| (host, taken));
+            }
+            let busy = self.footprint(first - 1..first);
+            let Some((host, (mut ahead, rest))) = early else {
+                let taken = Ahead::take(jobs, next, &busy, most);
+                if let Some(taken) = taken {
+                    firsts.push(first);
+                    all.push(taken);
+                }
+                continue;
+            };
+            hosts.push((host, first));
+            ahead.far = std::mem::take(&mut ahead.loads);
+            let mut left = vec![ahead.table.clone()];
+            left.extend(rest);
+            let rest = match Ahead::take(&left, next, &busy, most) {
+                Some((near, rest)) => {
+                    ahead.loads = near.loads;
+                    rest
+                }
+                None => left.split_off(1),
+            };
+            firsts.push(first);
+            all.push((ahead, rest));
         }
         // The last one first, so that the numbers of the other segments do not change.
-        for (first, (ahead, rest)) in all.into_iter().rev() {
+        for (&first, (ahead, rest)) in firsts.iter().zip(all).rev() {
             self.add_alternative(first, ahead, rest);
         }
+        let moved = |at: usize| at + firsts.iter().filter(|&&first| first < at).count();
+        for (host, first) in hosts {
+            let key = moved(first) + 1;
+            self.set_far(moved(host), key);
+            // The core can run the other first segment of the command in place of this one.
+            if firsts.contains(&host) {
+                self.set_far(moved(host) + 1, key);
+            }
+        }
+    }
+
+    fn footprint(&self, segments: Range<usize>) -> Footprint {
+        Footprint::of(self.segments()[segments].iter().flatten())
+    }
+
+    /// Whether the last segment of a command can load data for the command after it.
+    fn can_load(&self, before: &CommandSegments, next: &CommandSegments) -> bool {
+        before.segments.end == next.segments.start
+            && self.always_ends(&before.segments)
+            && self.always_starts(&next.segments)
     }
 
     /// Whether a command always runs its last segment one time, and no channel comes after it.

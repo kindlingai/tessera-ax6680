@@ -476,6 +476,7 @@ pub struct Kernel {
     reversed: bool,
     /// Loads of a segment that can run during the segment before it.
     ahead: BTreeMap<usize, Ahead>,
+    far: BTreeMap<usize, usize>,
 }
 
 /// Bytes of the tensors that later segments can also use, at each end of the main part of OCM.
@@ -512,6 +513,7 @@ impl Default for Kernel {
             kept: Kept::default(),
             reversed: false,
             ahead: BTreeMap::new(),
+            far: BTreeMap::new(),
         }
     }
 }
@@ -660,6 +662,16 @@ impl Kernel {
     /// after them, in place of the segment before the key.
     pub fn ahead(&self) -> &BTreeMap<usize, Ahead> {
         &self.ahead
+    }
+
+    /// Let `segment` also run the far loads of `ahead()[&key]`.
+    pub fn set_far(&mut self, segment: usize, key: usize) {
+        self.far.insert(segment, key);
+    }
+
+    /// The key in `ahead()` of the far loads that each segment runs.
+    pub fn far(&self) -> &BTreeMap<usize, usize> {
+        &self.far
     }
 
     /// Select the end of OCM where the next tensors start. Then the tensors of two segments can
