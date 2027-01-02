@@ -85,6 +85,7 @@ pub(super) struct Selected {
     name: String,
     file: String,
     definitions: HashMap<String, Value>,
+    fixed: Vec<String>,
 }
 
 /// Where a kernel finds its tensors and flags, when a command runs it.
@@ -179,7 +180,13 @@ fn root_ceil(value: u32) -> u32 {
 }
 
 impl Machine<'_> {
-    pub fn select(&mut self, name: &str, file: &str, values: &[(String, Expr)]) -> Result<()> {
+    pub fn select(
+        &mut self,
+        name: &str,
+        file: &str,
+        values: &[(String, Expr)],
+        fixed: &[String],
+    ) -> Result<()> {
         let mut definitions = HashMap::new();
         for (parameter, value) in values {
             let value = self.eval(value)?;
@@ -199,6 +206,7 @@ impl Machine<'_> {
             name: name.into(),
             file: file.into(),
             definitions,
+            fixed: fixed.to_vec(),
         });
         Ok(())
     }
@@ -227,6 +235,7 @@ impl Machine<'_> {
         let constants = std::mem::take(&mut self.header.constants);
         let header = Header {
             constants,
+            fixed_names: selected.fixed.clone(),
             ..Header::default()
         };
         let outer_header = std::mem::replace(&mut self.header, header);
@@ -256,7 +265,13 @@ impl Machine<'_> {
         self.definitions = outer_definitions;
         let mut header = std::mem::replace(&mut self.header, outer_header);
         self.header.constants = std::mem::take(&mut header.constants);
+        let is_input = |name: &&String| header.inputs.iter().any(|i| i.name == **name);
+        let other = selected.fixed.iter().find(|name| !is_input(name));
         result
+            .and_then(|()| match other {
+                Some(name) => Err(format!("no input has the name {name}")),
+                None => Ok(()),
+            })
             .and_then(|()| self.channels.agree(chip))
             .map_err(|e| format!("command {}: {e}", selected.name))?;
         Ok(header)

@@ -167,6 +167,8 @@ pub enum StmtKind {
         file: String,
         /// Values for the parameters of the kernel.
         definitions: Vec<(String, Expr)>,
+        /// Inputs that do not change while the block runs.
+        fixed: Vec<String>,
     },
     /// Elements of a command that turn on parts of the kernel.
     Flag {
@@ -581,10 +583,19 @@ impl Parser {
         let Token::Text(file) = self.next() else {
             return Err("expected the name of a file in quotes".into());
         };
+        let definitions = self.definitions()?;
+        let mut fixed = Vec::new();
+        if self.take_word("fixed") {
+            fixed.push(self.name()?);
+            while self.take(",") {
+                fixed.push(self.name()?);
+            }
+        }
         Ok(StmtKind::Command {
             name,
             file,
-            definitions: self.definitions()?,
+            definitions,
+            fixed,
         })
     }
 

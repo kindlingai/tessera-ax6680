@@ -294,6 +294,23 @@ segment {
 }
 ";
 
+#[test]
+fn a_run_line_names_the_fixed_inputs() {
+    let text = |kernel: &str, fixed: &str| {
+        let runs = format!("run a = \"file\"{fixed}\n run b = \"file\"{fixed}");
+        let block = format!("kernel k\ncores 4\nresident {{\n {runs}\n}}\n");
+        let source = Source::with_files(&block, &|_| Ok(kernel.into())).expect("a source");
+        let module = source.module(&["command_ahead=65536"])?;
+        print(&module)
+    };
+    let plain = SUBTRACT.replace("fixed input", "input");
+    let fixed = text(SUBTRACT, "");
+    assert_eq!(text(&plain, " fixed w"), fixed);
+    assert_ne!(text(&plain, " fixed x"), fixed);
+    let error = text(&plain, " fixed v").expect_err("no input v");
+    assert!(error.contains("no input has the name v"), "{error}");
+}
+
 /// The same function, in a segment that runs for each half.
 const HALVES: &str = "kernel halves
 program_bytes 8192

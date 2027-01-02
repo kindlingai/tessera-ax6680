@@ -95,6 +95,8 @@ pub(super) struct Header {
     pub inputs: Vec<Argument>,
     /// Inputs that no kernel of a resident block writes.
     pub fixed: HashSet<usize>,
+    /// The names of more such inputs, from the block.
+    pub fixed_names: Vec<String>,
     pub outputs: Vec<Argument>,
     pub constants: Vec<Constant>,
     pub params: Vec<Param>,
@@ -153,6 +155,7 @@ impl Source {
                 name: name.clone(),
                 file: name,
                 definitions: Vec::new(),
+                fixed: Vec::new(),
             });
         }
         let statement = |kind| Stmt { line: 0, kind };
@@ -636,10 +639,14 @@ impl<'a> Machine<'a> {
                 index,
                 shape,
             } => {
-                if *fixed {
-                    self.header.fixed.insert(self.header.inputs.len());
+                let row = self.header.inputs.len();
+                self.argument(*input, name, index.as_ref(), shape)?;
+                let header = &mut self.header;
+                let is_named = |i: &Argument| header.fixed_names.contains(&i.name);
+                if *fixed || header.inputs.get(row).is_some_and(is_named) {
+                    header.fixed.insert(row);
                 }
-                self.argument(*input, name, index.as_ref(), shape)
+                Ok(())
             }
             StmtKind::Include(name) => {
                 let files = self.files;
@@ -650,7 +657,8 @@ impl<'a> Machine<'a> {
                 name,
                 file,
                 definitions,
-            } => self.select(name, file, definitions),
+                fixed,
+            } => self.select(name, file, definitions, fixed),
             StmtKind::Flag { name, count } => {
                 let count = count.as_ref().map(|c| self.eval(c)?.size()).transpose()?;
                 self.flag(name, count.unwrap_or(1))
