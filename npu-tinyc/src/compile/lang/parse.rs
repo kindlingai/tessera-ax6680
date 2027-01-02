@@ -170,6 +170,8 @@ pub enum StmtKind {
         /// Inputs that do not change while the block runs.
         fixed: Vec<String>,
     },
+    /// A place in a resident block where the kernel can wait for the host.
+    Stop(String),
     /// Elements of a command that turn on parts of the kernel.
     Flag {
         name: String,
@@ -708,6 +710,7 @@ impl Parser {
             },
             // These words can also be the names of tensors.
             "run" if matches!(self.peek(), Token::Name(_)) => self.command()?,
+            "stop" if matches!(self.peek(), Token::Name(_)) => StmtKind::Stop(self.name()?),
             "resident" if self.is("{") => StmtKind::Resident(self.block()?),
             "flag" if matches!(self.peek(), Token::Name(_)) => StmtKind::Flag {
                 name: self.name()?,

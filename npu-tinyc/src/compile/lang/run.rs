@@ -45,6 +45,15 @@ pub struct Source {
     files: Files,
 }
 
+/// A part of a resident block.
+#[derive(Clone, Copy, Debug)]
+pub enum Part<'a> {
+    /// A kernel, and the names of its inputs that do not change while the block runs.
+    Run(&'a Source, &'a [String]),
+    /// The kernel can wait for the host here.
+    Stop,
+}
+
 type Files = HashMap<String, Vec<Stmt>>;
 
 /// Add the files that the statements include. `read` gives the text of a file.
@@ -141,11 +150,24 @@ impl Source {
     /// A kernel with a `resident` block that runs `kernels` in this order. No kernel uses other
     /// files. The command of kernel `i` has the name `k<i>`.
     pub fn resident(name: &str, kernels: &[&Self]) -> Result<Self> {
+        let parts: Vec<_> = kernels
+            .iter()
+            .map(|kernel| Part::Run(kernel, &[]))
+            .collect();
+        Self::resident_parts(name, &parts)
+    }
+
+    /// The same with stops. Part `i` has the name `k<i>`.
+    pub fn resident_parts(name: &str, parts: &[Part]) -> Result<Self> {
         let mut files = fixed_files()?;
         let mut cores = 1;
         let mut commands = Vec::new();
-        for (i, kernel) in kernels.iter().enumerate() {
+        for (i, part) in parts.iter().enumerate() {
             let name = format!("k{i}");
+            let Part::Run(kernel, fixed) = part else {
+                commands.push(StmtKind::Stop(name));
+                continue;
+            };
             if kernel.files.len() > FILES.len() {
                 return Err(format!("{name} uses other files"));
             }
@@ -155,7 +177,7 @@ impl Source {
                 name: name.clone(),
                 file: name,
                 definitions: Vec::new(),
-                fixed: Vec::new(),
+                fixed: fixed.to_vec(),
             });
         }
         let statement = |kind| Stmt { line: 0, kind };
@@ -658,7 +680,8 @@ impl<'a> Machine<'a> {
                 file,
                 definitions,
                 fixed,
-            } => self.select(name, file, definitions, fixed),
+            } => self.select(name, Some(file), definitions, fixed),
+            StmtKind::Stop(name) => self.select(name, None, &[], &[]),
             StmtKind::Flag { name, count } => {
                 let count = count.as_ref().map(|c| self.eval(c)?.size()).transpose()?;
                 self.flag(name, count.unwrap_or(1))

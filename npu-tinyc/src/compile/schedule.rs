@@ -64,7 +64,8 @@ struct Uses {
     written: Vec<(u8, u16, View)>,
     /// The writes that show that a job has read the data, by unit.
     readers: BTreeMap<u8, u16>,
-    /// Streams keep a loaded pointer or offset, so its tensor cannot get new data.
+    /// The streams of a segment keep a loaded pointer or offset, so its tensor cannot get new
+    /// data in this segment.
     fixed: bool,
     /// SDMA units that read the data, with the number of their counted jobs before the read.
     /// The next count of such a unit shows that the read is complete.
@@ -1684,6 +1685,8 @@ impl Scheduler {
             let streams = std::mem::replace(&mut unit.streams, new_streams());
             out.extend(unit_streams(eu, &streams, &index.to_string())?);
         }
+        // The next segment has new streams.
+        self.uses.values_mut().for_each(|uses| uses.fixed = false);
         Ok(Segment {
             io: section(&format!("io{index}"), io, stored),
             compute: section(&format!("compute{index}"), compute, stored),

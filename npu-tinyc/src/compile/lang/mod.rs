@@ -12,4 +12,4 @@ mod value;
 
 pub use flatten::flatten;
 pub use resident::{Command, Commands, Flag};
-pub use run::{Param, Source};
+pub use run::{Param, Part, Source};
