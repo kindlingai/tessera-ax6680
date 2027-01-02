@@ -472,6 +472,9 @@ impl Machine<'_> {
     ) -> Result<Slice> {
         /// Outputs that are next to each other in one beat of the results.
         const NEXT_OUTPUTS: u32 = 16;
+        if input.element == BF16 {
+            return self.transpose_bf16(call, input, target, keep);
+        }
         let group = match input.element {
             FP32 => 128,
             FP8 => 16,
@@ -505,6 +508,52 @@ impl Machine<'_> {
         let (from, view) = (read(input, from)?, write(&to, view)?);
         let element = input.element.whole().ok_or("scales have full bytes")?;
         self.arrange(call, Arrange::Transpose(element), from, view)?;
+        Ok(to)
+    }
+
+    /// Changes `[128, 16 * n]` to `[16 * n, 128]`. A job exchanges blocks of 16 rows and 16 columns.
+    fn transpose_bf16(
+        &mut self,
+        call: &Call,
+        input: &Slice,
+        target: Option<Slice>,
+        keep: bool,
+    ) -> Result<Slice> {
+        const BLOCK: u32 = BEAT_BYTES / 2;
+        let columns = input.shape().last().map_or(0, |&n| n);
+        if columns == 0 || !columns.is_multiple_of(BLOCK) {
+            return Err(format!(
+                "a transpose of bf16 needs a multiple of {BLOCK} columns, not {columns}"
+            ));
+        }
+        expect_shape("the input", input, BF16, &[JOB_OUTPUTS, columns])?;
+        let to = self.target(target, BF16, &[columns, JOB_OUTPUTS], keep)?;
+        let parts = columns / BLOCK;
+        let (rows, results) = (input.rows()?, to.rows()?);
+        let (&[from_row], &[to_row]) = (&rows.loops[..], &results.loops[..]) else {
+            return Err("a transpose needs rows with one stride".into());
+        };
+        let loops = |loops: &[(u32, u32)]| {
+            let used = loops.iter().filter(|(_, count)| *count > 1);
+            used.map(|&(stride, count)| Loop { stride, count })
+                .collect()
+        };
+        let from = View {
+            address: rows.address,
+            line_bytes: BEAT_BYTES,
+            loops: loops(&[(from_row.stride, JOB_OUTPUTS), (BEAT_BYTES, parts)]),
+        };
+        let view = View {
+            address: results.address,
+            line_bytes: BEAT_BYTES,
+            loops: loops(&[
+                (to_row.stride, BLOCK),
+                (BEAT_BYTES, JOB_OUTPUTS / BLOCK),
+                (BLOCK * to_row.stride, parts),
+            ]),
+        };
+        let (from, view) = (read(input, from)?, write(&to, view)?);
+        self.arrange(call, Arrange::Transpose(ElementType::BF16), from, view)?;
         Ok(to)
     }
 

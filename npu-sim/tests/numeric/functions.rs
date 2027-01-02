@@ -47,6 +47,46 @@ segment {
     assert_eq!(simulator.bf16("y"), even);
 }
 
+#[test]
+fn a_transpose_of_bf16_exchanges_rows_and_columns() {
+    // The source and the target are parts of wider rows.
+    let kernel = |columns: usize| {
+        format!(
+            "kernel k
+input x bf16[128, 64]
+output y bf16[{columns}, 256]
+segment {{
+    a = load x
+    buffer b bf16[{columns}, 256]
+    b[:] = teng.min(a[0, ..1], a[0, ..1])
+    b[:, 128..] = dau.transpose(a[:, 16..+{columns}])
+    y[:] = store b
+}}"
+        )
+    };
+    let x: Vec<f32> = (0..128 * 64).map(|i| (i * 7 % 251) as f32).collect();
+    for columns in [16, 48] {
+        let module = Source::parse(&kernel(columns)).and_then(|source| source.module(&[]));
+        let mut simulator = Simulator::new(&module.expect("a module"));
+        simulator.set("x", &bf16(&x));
+        simulator.run();
+        let y = simulator.bf16("y");
+        for (at, value) in y.iter().enumerate() {
+            let (column, row) = (at / 256, at % 256);
+            let expected = row
+                .checked_sub(128)
+                .map_or(0.0, |row| x[row * 64 + 16 + column]);
+            assert_eq!(
+                *value, expected,
+                "{columns} columns, row {row}, column {column}"
+            );
+        }
+    }
+    let error = Source::parse(&kernel(24)).and_then(|source| source.module(&[]));
+    let error = error.map(|_| ()).expect_err("half a block");
+    assert!(error.contains("a multiple of 16 columns"), "{error}");
+}
+
 /// A clear of a row, then a load of a part of it.
 const CLEAR_AND_LOAD: &str = "kernel k
 input x fp32[1, 8]
