@@ -1,6 +1,6 @@
 //! Tensors, jobs and OCM allocation of a kernel for one core.
 
-use super::ahead::Ahead;
+use super::ahead::{Ahead, Exit};
 use super::function::Function;
 use super::matmul::{FloatType, Format};
 use crate::asm::ElementType;
@@ -477,6 +477,7 @@ pub struct Kernel {
     /// Loads of a segment that can run during the segment before it.
     ahead: BTreeMap<usize, Ahead>,
     far: BTreeMap<usize, Vec<usize>>,
+    exits: BTreeMap<usize, Exit>,
 }
 
 /// Bytes of the tensors that later segments can also use, at each end of the main part of OCM.
@@ -514,6 +515,7 @@ impl Default for Kernel {
             reversed: false,
             ahead: BTreeMap::new(),
             far: BTreeMap::new(),
+            exits: BTreeMap::new(),
         }
     }
 }
@@ -613,6 +615,14 @@ impl Kernel {
         move_keys(&mut self.channels, moved);
         move_keys(&mut self.ahead, moved);
         self.ahead.insert(added, ahead);
+    }
+
+    pub fn exits(&self) -> &BTreeMap<usize, Exit> {
+        &self.exits
+    }
+
+    pub fn set_exit(&mut self, segment: usize, exit: Exit) {
+        self.exits.insert(segment, exit);
     }
 
     /// Repeat all segments. If the cores exchange data, they also complete each iteration

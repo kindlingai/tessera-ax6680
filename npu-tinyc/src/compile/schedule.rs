@@ -1,6 +1,6 @@
 //! Turns jobs into instruction streams, and streams into dispatcher programs.
 
-use super::ahead::Ahead;
+use super::ahead::{Ahead, Exit};
 use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Handshake, Job, Kernel, LookupJob,
     Pass, Read, Repeat, SelectedRows, TensorId, VectorJob, View, When, Write, POINTER_BYTES,
@@ -880,13 +880,13 @@ fn no_place([io, compute]: [u32; 2], range: &Range<u32>) -> String {
 }
 
 /// Give each segment one address for its microcode. A core can copy the microcode of a segment
-/// while it runs a segment before it, if the two do not overlap. `next` has the segment that can
-/// come after each one. Gives the segments for which the copy of the next one can be early.
+/// while it runs a segment before it, if the two do not overlap. `next` has the segments that can
+/// come after each one. Gives those of them for which the copy can be early.
 fn place_in_turn(
     segments: &mut [Segment],
     range: Range<u32>,
-    next: &[Option<usize>],
-) -> Result<Vec<bool>, String> {
+    next: &[Vec<usize>],
+) -> Result<Vec<Vec<usize>>, String> {
     let sizes: Vec<u32> = segments.iter().map(segment_bytes).collect();
     if let Some(at) = sizes.iter().position(|&s| s > range.end - range.start) {
         let bytes = |codes: &[Code]| codes.iter().map(code_bytes).sum::<u32>();
@@ -897,7 +897,7 @@ fn place_in_turn(
     for (index, &size) in sizes.iter().enumerate() {
         let mut others = Vec::new();
         for (earlier, place) in places.iter().enumerate() {
-            if next[earlier] == Some(index) || next[index] == Some(earlier) {
+            if next[earlier].contains(&index) || next[index].contains(&earlier) {
                 others.push(place.clone());
             }
         }
@@ -910,7 +910,8 @@ fn place_in_turn(
     }
     let mut early = Vec::new();
     for (place, next) in places.iter().zip(next) {
-        early.push(next.is_some_and(|next| !overlap(place, &places[next])));
+        let apart = next.iter().filter(|&&next| !overlap(place, &places[next]));
+        early.push(apart.copied().collect());
     }
     for (segment, place) in segments.iter_mut().zip(places) {
         segment.set_place(place.start);
@@ -973,11 +974,12 @@ struct ProgramCode<'a> {
     late: bool,
     /// The segment that can come after each one without a jump over a command.
     next: &'a [Option<usize>],
-    /// The core can copy the microcode of the next segment while these segments run.
-    early: &'a [bool],
+    /// The segments for which the core can copy the microcode while each segment runs.
+    early: &'a [Vec<usize>],
     ahead: &'a BTreeMap<usize, Ahead>,
     /// The keys in `ahead` of the far loads that each segment runs.
     far: &'a BTreeMap<usize, Vec<usize>>,
+    exits: &'a BTreeMap<usize, Exit>,
     repeat: Option<Repeat>,
     until: &'a BTreeMap<usize, u32>,
     when: &'a [When],
@@ -1074,6 +1076,8 @@ const OTHER_GPR: u8 = 10;
 const COPY_GPR: u8 = 11;
 /// Not 0 if this pass did not copy the microcode of all segments.
 const MISSED_GPR: u8 = 12;
+/// Not 0 if no other segment of the command runs. Only the compute program sets it.
+const LAST_GPR: u8 = 16;
 /// The base of the shared sync registers, in a kernel with channels.
 const SHARED_GPR: u8 = 7;
 /// The value of this register is always 0, so a jump goes only to its offset.
@@ -1171,7 +1175,11 @@ impl ProgramCode<'_> {
             Some(0) if self.kept => Vec::new(),
             // The copy for the next segment can be on its way.
             _ if self.kept && self.sections(segment).is_empty() => Vec::new(),
-            Some(next) if self.early[segment] && self.ahead_in(segment).is_none() => {
+            // This copy occurs after the tests for the loads.
+            Some(_) if self.ahead_in(segment).is_some() || self.exits.contains_key(&segment) => {
+                Vec::new()
+            }
+            Some(next) if self.early[segment].contains(&next) => {
                 self.unless_kept(self.copy_segment(next), format!("early{segment}"))
             }
             _ => Vec::new(),
@@ -1187,7 +1195,7 @@ impl ProgramCode<'_> {
     /// Whether the segments that can come before this one have copied its microcode.
     fn is_copied(&self, segment: usize) -> bool {
         let mut before = (0..self.segments.len()).filter(|&s| self.next[s] == Some(segment));
-        self.stays || before.all(|s| self.early[s])
+        self.stays || before.all(|s| self.early[s].contains(&segment))
     }
 
     /// The loads that can run in this segment, and the segment that comes after them.
@@ -1220,7 +1228,8 @@ impl ProgramCode<'_> {
         let mut statements = self.test(segment);
         // The segment before it has loaded data for the other segment.
         let after_loads = segment + 1;
-        if ran && self.ahead.contains_key(&after_loads) {
+        let loads = self.ahead.get(&after_loads);
+        if ran && loads.is_some_and(|loads| loads.after_last) {
             statements.extend(self.set_counts(segment, after_loads));
             if !self.is_copied(after_loads) {
                 statements.extend(self.copy_late(after_loads));
@@ -1331,29 +1340,73 @@ impl ProgramCode<'_> {
         statements
     }
 
-    /// Load data of the command after this one, if it runs. `next` is its first segment then.
-    fn load_near(&self, segment: usize, next: usize, ahead: &Ahead) -> Vec<Statement> {
-        let (not_ahead, have) = (format!("not_ahead{segment}"), format!("have{segment}"));
-        let mut statements = self.test_ahead(&ahead.words, &not_ahead);
-        let copy_next = !self.stays && self.early[segment];
-        if let (IO, Some(loads)) = (self.vnpu, &self.segments[segment].ahead) {
-            statements.extend(self.start_next(loads.table()));
-            if copy_next {
-                statements.extend(self.copy_segment(next));
-            }
-            if !ahead.far.is_empty() {
-                let other = AddType::SetGprAndImm;
-                let other = Inst::add(other, OTHER_GPR, far_gpr(ahead), -ahead.command);
-                statements.push(other.into());
-                statements.push(branch(OTHER_GPR, have.clone()));
-                statements.extend(self.start_next(loads.far()));
-                statements.push(with_label(Inst::nop(), have));
-            }
-            statements.extend(self.start_next(loads.near()));
-        } else if copy_next {
-            statements.extend(self.copy_segment(next));
+    /// Copy the microcode of a segment that comes after this one, if it has a different place.
+    fn copy_follower(&self, segment: usize, next: usize) -> Vec<Statement> {
+        match !self.stays && self.early[segment].contains(&next) {
+            true => self.copy_segment(next),
+            false => Vec::new(),
         }
-        statements.push(with_label(Inst::nop(), not_ahead));
+    }
+
+    /// Load data of the command after this one. `next` is its first segment then.
+    fn load_near(&self, segment: usize, next: usize, ahead: &Ahead) -> Vec<Statement> {
+        let copies = self.copy_follower(segment, next);
+        let (IO, Some(loads)) = (self.vnpu, &self.segments[segment].ahead) else {
+            return copies;
+        };
+        let have = format!("have{segment}");
+        let mut statements = self.start_next(loads.table());
+        statements.extend(copies);
+        if !ahead.far.is_empty() {
+            let other = AddType::SetGprAndImm;
+            let other = Inst::add(other, OTHER_GPR, far_gpr(ahead), -ahead.command);
+            statements.push(other.into());
+            statements.push(branch(OTHER_GPR, have.clone()));
+            statements.extend(self.start_next(loads.far()));
+            statements.push(with_label(Inst::nop(), have));
+        }
+        statements.extend(self.start_next(loads.near()));
+        statements
+    }
+
+    /// If this segment is the last one of its command and the next command runs, load its data,
+    /// complete this segment and go to the next command.
+    fn leave(&self, segment: usize, exit: &Exit, stores: &[StreamCode]) -> Vec<Statement> {
+        let not_last = format!("not_last{segment}");
+        let is_compute = self.vnpu == COMPUTE;
+        let mut statements =
+            Vec::from_iter(is_compute.then(|| Inst::add(AddType::SetImm, LAST_GPR, 0, 1).into()));
+        for (index, &flag) in exit.zeros.iter().enumerate() {
+            if is_compute {
+                statements.push(Inst::ldm_dispatcher(AHEAD_GPR, 0, 0, flag / 4).into());
+            }
+            statements.push(Inst::barrier().into());
+            if is_compute {
+                let zero = format!("zero{segment}.{index}");
+                statements.push(branch(AHEAD_GPR, zero.clone()));
+                // Without a run, the time model does not know this 0. Thus it continues with the
+                // loads, as it does for each flag of a command.
+                let clear = Inst::add(AddType::SetGprAndImm, LAST_GPR, ZERO_GPR, 0);
+                statements.push(clear.into());
+                statements.push(with_label(Inst::nop(), zero));
+            }
+        }
+        statements.push(Inst::barrier().into());
+        statements.push(branch(LAST_GPR, not_last.clone()));
+        let ahead = &self.ahead[&exit.to];
+        statements.extend(self.test_ahead(&ahead.words, &not_last));
+        statements.extend(self.load_near(segment, exit.to, ahead));
+        statements.extend(self.start_next(stores));
+        statements.extend([Inst::wait_idle(WAIT_UNITS).into(), Inst::barrier().into()]);
+        statements.extend(self.set_counts(segment + 1, exit.to));
+        if !self.early[segment].contains(&exit.to) {
+            statements.extend(self.copy_late(exit.to));
+        }
+        statements.push(Inst::barrier().into());
+        statements.push(branch(ZERO_GPR, format!("loaded{}", exit.to)));
+        statements.push(with_label(Inst::nop(), not_last));
+        let next = self.next[segment];
+        statements.extend(next.map_or(Vec::new(), |next| self.copy_follower(segment, next)));
         statements
     }
 
@@ -1384,7 +1437,8 @@ impl ProgramCode<'_> {
         let streams: Vec<StreamCode> = streams.take(own).cloned().collect();
         let near = self.ahead_in(segment);
         let far = self.far.get(&segment).map_or(&[][..], Vec::as_slice);
-        if near.is_none() && far.is_empty() {
+        let exit = self.exits.get(&segment);
+        if near.is_none() && far.is_empty() && exit.is_none() {
             return self.start_streams(&streams);
         }
         let stores = match self.vnpu {
@@ -1393,7 +1447,13 @@ impl ProgramCode<'_> {
         };
         let mut statements = self.start_streams(&streams[..stores]);
         if let Some((next, ahead)) = near {
+            let not_ahead = format!("not_ahead{segment}");
+            statements.extend(self.test_ahead(&ahead.words, &not_ahead));
             statements.extend(self.load_near(segment, next, ahead));
+            statements.push(with_label(Inst::nop(), not_ahead));
+        }
+        if let Some(exit) = exit {
+            statements.extend(self.leave(segment, exit, &streams[stores..]));
         }
         for (key, loads) in far.iter().zip(&self.segments[segment].far) {
             statements.extend(self.load_far(segment, &self.ahead[key], loads));
@@ -1710,7 +1770,8 @@ fn next_segments(kernel: &Kernel) -> Vec<Option<usize>> {
             after += 1;
         }
         // A command with loads in this segment continues after them.
-        if kernel.ahead().contains_key(&(after + 1)) {
+        let loads = kernel.ahead().get(&(after + 1));
+        if loads.is_some_and(|loads| loads.after_last) {
             after += 1;
         }
         next.push(match after < count {
@@ -1733,7 +1794,7 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
     let mut counts = vec![Counts::new()];
     let mut shared_registers = BTreeSet::new();
     let next = next_segments(kernel);
-    let ahead = kernel.ahead();
+    let (ahead, exits) = (kernel.ahead(), kernel.exits());
     let mut before = None;
     for (index, jobs) in kernel.segments().iter().enumerate() {
         let dram_bytes = scheduler.dram_bytes;
@@ -1749,7 +1810,8 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
         if ahead.contains_key(&(index + 1)) {
             before = Some(scheduler.uses.clone());
         }
-        let loads = next[index].and_then(|next| ahead.get(&next));
+        let exit = exits.get(&index).map(|exit| exit.to);
+        let loads = exit.or(next[index]).and_then(|next| ahead.get(&next));
         let far = kernel.far().get(&index).map_or(&[][..], Vec::as_slice);
         let stores_at = match loads.is_some() || !far.is_empty() {
             true => Some(jobs_before_stores(jobs)?),
@@ -1783,12 +1845,18 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
     let late = kernel.late_copy();
     let copies_again = kernel.repeat().is_some() && !(late && segments.len() == 1);
     let all_fit = copies_again && place_all(&mut segments, code_range.clone());
+    let mut after: Vec<Vec<usize>> = next.iter().map(|next| Vec::from_iter(*next)).collect();
+    for (&segment, exit) in exits {
+        after[segment].push(exit.to);
+    }
     let early = match (all_fit, late) {
-        (true, _) => vec![!late; segments.len()],
-        (false, false) => place_in_turn(&mut segments, code_range, &next)?,
-        (false, true) => {
-            place_at_start(&mut segments, code_range)?;
-            vec![false; segments.len()]
+        (true, false) => after,
+        (false, false) => place_in_turn(&mut segments, code_range, &after)?,
+        (fits, true) => {
+            if !fits {
+                place_at_start(&mut segments, code_range)?;
+            }
+            vec![Vec::new(); segments.len()]
         }
     };
     let stays = all_fit && late;
@@ -1827,6 +1895,7 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             early: &early,
             ahead,
             far: kernel.far(),
+            exits,
             repeat: kernel.repeat(),
             until: kernel.until(),
             when: kernel.when(),
@@ -1845,6 +1914,7 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             early: &early,
             ahead,
             far: kernel.far(),
+            exits,
             repeat: kernel.repeat(),
             until: kernel.until(),
             when: kernel.when(),

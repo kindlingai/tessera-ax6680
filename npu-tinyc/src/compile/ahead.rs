@@ -8,6 +8,10 @@
 //! their OCM. The host can skip each command. Thus the command between loads the same data again
 //! if the far loads did not run.
 //!
+//! The last segment of a command does not run each time if it is in a `when`. Then each segment that
+//! can be the last one that runs has the loads. It starts them only if the flags show that no other
+//! segment of its command runs, and the core continues with the next command.
+//!
 //! At a stop, the kernel waits for the host, and no unit has work. The loads of the two commands
 //! after the stop can run before this wait, in the same way as far loads.
 
@@ -96,6 +100,18 @@ pub struct Ahead {
     pub loads: Vec<(EuId, Job)>,
     /// The position of the command in the block. It is not 0.
     pub command: i32,
+    /// The segment before the command in the block has the loads.
+    pub after_last: bool,
+}
+
+/// A segment from which a core can go to the next command, past other segments of its command.
+#[derive(Clone, Debug)]
+pub struct Exit {
+    /// OCM addresses of the flags of these other segments. The segment is the last one of its
+    /// command if all of them are 0.
+    pub zeros: Vec<u32>,
+    /// The first segment of the next command, which uses the loads.
+    pub to: usize,
 }
 
 impl Ahead {
@@ -172,6 +188,7 @@ impl Ahead {
             far: Vec::new(),
             loads,
             command: command.position,
+            after_last: true,
         };
         (!ahead.loads.is_empty()).then_some((ahead, rest))
     }
@@ -185,13 +202,23 @@ impl Kernel {
         let mut all = Vec::new();
         // The segment that loads, and the first segment of the command that it loads for.
         let mut hosts = Vec::new();
+        let mut exits = Vec::new();
         for (at, part) in parts.iter().enumerate().skip(1) {
             let BlockPart::Command(next) = part else {
                 continue;
             };
             let before = &parts[at - 1];
             let first = next.segments.start;
-            if !self.can_load(before, next) {
+            let after_last = self.can_load(before, next);
+            let own_exits = match before {
+                BlockPart::Command(before)
+                    if before.segments.end == first && self.always_starts(&next.segments) =>
+                {
+                    self.exits_of(&before.segments)
+                }
+                _ => Vec::new(),
+            };
+            if !after_last && own_exits.is_empty() {
                 continue;
             }
             let jobs = &self.segments()[first];
@@ -213,12 +240,19 @@ impl Kernel {
                 early = Ahead::take(jobs, next, &busy, most).map(|taken| (host, taken));
             }
             let most = if before.is_stop() { 0 } else { limits.near[at] };
-            let busy = self.footprint(first - 1..first);
+            let mut busy = Footprint::default();
+            let last = after_last.then_some(first - 1);
+            for host in own_exits.iter().map(|(host, _)| *host).chain(last) {
+                let jobs = &self.segments()[host];
+                jobs.iter().for_each(|(_, job)| busy.add(job));
+            }
             let Some((host, (mut ahead, rest))) = early else {
                 let taken = Ahead::take(jobs, next, &busy, most);
-                if let Some(taken) = taken {
+                if let Some((mut ahead, rest)) = taken {
+                    ahead.after_last = after_last;
+                    exits.extend(own_exits.into_iter().map(|exit| (exit, first)));
                     firsts.push(first);
-                    all.push(taken);
+                    all.push((ahead, rest));
                 }
                 continue;
             };
@@ -233,6 +267,8 @@ impl Kernel {
                 }
                 None => left.split_off(1),
             };
+            ahead.after_last = after_last;
+            exits.extend(own_exits.into_iter().map(|exit| (exit, first)));
             firsts.push(first);
             all.push((ahead, rest));
         }
@@ -249,6 +285,50 @@ impl Kernel {
                 self.set_far(moved(host) + 1, key);
             }
         }
+        for ((host, zeros), first) in exits {
+            let to = moved(first) + 1;
+            let exit = Exit { zeros, to };
+            if firsts.contains(&host) {
+                self.set_exit(moved(host) + 1, exit.clone());
+            }
+            self.set_exit(moved(host), exit);
+        }
+    }
+
+    /// The segments of a command that can be the last ones that run, without the last one in the
+    /// block. Each has the flags that are all 0 then.
+    fn exits_of(&self, command: &Range<usize>) -> Vec<(usize, Vec<u32>)> {
+        let mut exits = Vec::new();
+        for host in command.start..command.end - 1 {
+            let mut channels = self.channels().range(host + 1..=command.end);
+            if channels.next().is_some() || self.until().contains_key(&host) {
+                continue;
+            }
+            let Some(zeros) = self.flags_after(host, command.end) else {
+                continue;
+            };
+            // The test occurs while the jobs of the segment run.
+            let used = self.footprint(host..host + 1);
+            let writes = |&flag: &u32| used.writes_ocm(&View::line(flag, size_of::<u32>() as u32));
+            if !zeros.iter().any(writes) {
+                exits.push((host, zeros));
+            }
+        }
+        exits
+    }
+
+    /// The flags of all segments from `host` to `end`. None if one of them always runs after
+    /// `host`.
+    fn flags_after(&self, host: usize, end: usize) -> Option<Vec<u32>> {
+        let mut flags = Vec::new();
+        let mut at = host + 1;
+        while at < end {
+            let whens = self.when().iter().filter(|when| when.segments.start == at);
+            let longest = whens.max_by_key(|when| when.segments.end)?;
+            flags.push(longest.word);
+            at = longest.segments.end;
+        }
+        Some(flags)
     }
 
     fn footprint(&self, segments: Range<usize>) -> Footprint {
@@ -258,15 +338,13 @@ impl Kernel {
     /// Whether a part of the block can load data for the command after it.
     fn can_load(&self, before: &BlockPart, next: &CommandSegments) -> bool {
         before.segments().end == next.segments.start
-            && self.always_ends(before.segments())
+            && self.ends_once(before.segments())
             && self.always_starts(&next.segments)
     }
 
-    /// Whether a command always runs its last segment one time, and no channel comes after it.
-    fn always_ends(&self, command: &Range<usize>) -> bool {
-        let is_part = |when: &Range<usize>| when.end == command.end && when.start > command.start;
-        !self.when().iter().any(|when| is_part(&when.segments))
-            && !self.until().contains_key(&(command.end - 1))
+    /// Whether a command runs its last segment at most one time, and no channel comes after it.
+    fn ends_once(&self, command: &Range<usize>) -> bool {
+        !self.until().contains_key(&(command.end - 1))
             && !self.channels().contains_key(&command.end)
     }
 

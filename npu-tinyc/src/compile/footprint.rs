@@ -46,6 +46,8 @@ pub struct Footprint {
     pub loads: Vec<DramPart>,
     pub stores: Vec<DramPart>,
     ocm: Vec<View>,
+    /// The part of `ocm` that the jobs write.
+    written: Vec<View>,
 }
 
 impl Footprint {
@@ -64,7 +66,7 @@ impl Footprint {
             } => {
                 self.loads.push(DramPart::new(from, source));
                 self.address(from);
-                self.ocm.push(to.view.clone());
+                self.write(&to.view);
             }
             Job::Store {
                 from, to, target, ..
@@ -76,7 +78,7 @@ impl Footprint {
             Job::Gather { rows, to, .. } => {
                 self.loads.push(DramPart::rows(rows));
                 self.selected(rows);
-                self.ocm.push(to.view.clone());
+                self.write(&to.view);
             }
             Job::Scatter { from, rows, .. } => {
                 self.stores.push(DramPart::rows(rows));
@@ -86,33 +88,39 @@ impl Footprint {
             Job::Conv(job) => {
                 let views = [&job.weights.view, &job.params.view, &job.input.view];
                 self.ocm.extend(views.into_iter().cloned());
-                self.ocm.push(job.output.view.clone());
+                self.write(&job.output.view);
                 if let Pass::Last { sums } = &job.pass {
                     self.ocm.push(sums.view.clone());
                 }
             }
             Job::Lookup(job) => {
-                let views = [&job.table.view, &job.codes.view, &job.output.view];
+                let views = [&job.table.view, &job.codes.view];
                 self.ocm.extend(views.into_iter().cloned());
+                self.write(&job.output.view);
             }
             Job::Vector(job) => {
                 let inputs = job.inputs.iter().map(|(_, read)| read.view.clone());
                 self.ocm.extend(inputs);
-                self.ocm.push(job.output.1.view.clone());
+                self.write(&job.output.1.view);
             }
             Job::Function(job) => {
                 let inputs = job.inputs().into_iter().map(|(_, (_, read))| &read.view);
                 self.ocm.extend(inputs.cloned());
                 self.ocm.push(job.table.view.clone());
-                self.ocm.push(job.output.1.view.clone());
+                self.write(&job.output.1.view);
             }
             Job::Arrange(job) => {
                 self.ocm.push(job.input.view.clone());
-                self.ocm.push(job.output.view.clone());
+                self.write(&job.output.view);
             }
             // It uses only the table of DRAM pointers, which does not change.
             Job::Exchange(_) => {}
         }
+    }
+
+    fn write(&mut self, view: &View) {
+        self.ocm.push(view.clone());
+        self.written.push(view.clone());
     }
 
     /// The words in OCM from which a stream gets a DRAM address.
@@ -127,6 +135,11 @@ impl Footprint {
     fn selected(&mut self, rows: &SelectedRows) {
         self.address(&rows.base);
         self.ocm.push(rows.order.view.clone());
+    }
+
+    /// Whether a job writes one of these bytes.
+    pub fn writes_ocm(&self, view: &View) -> bool {
+        self.written.iter().any(|written| written.overlaps(view))
     }
 
     /// Whether a job reads or writes one of these bytes.
@@ -193,8 +206,10 @@ mod tests {
         assert_eq!(used.stores, [part(Some(0..64))]);
         for (at, is_used) in [(0x1000, true), (0x1040, false), (0x1080, true)] {
             assert_eq!(used.uses_ocm(&View::line(at, 64)), is_used, "{at:#x}");
+            assert_eq!(used.writes_ocm(&View::line(at, 64)), is_used, "{at:#x}");
         }
-        assert!(used.uses_ocm(&View::line(POINTER, 4)));
+        let pointer = View::line(POINTER, 4);
+        assert!(used.uses_ocm(&pointer) && !used.writes_ocm(&pointer));
     }
 
     #[test]

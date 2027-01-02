@@ -1,5 +1,5 @@
 //! Stops in resident blocks. The host works between two commands of a pass.
-use crate::resident::{HALVES, SUBTRACT};
+use crate::resident::{CHOICES, HALVES, SUBTRACT};
 use crate::simulator::Simulator;
 use npu_sim::exec::{Memory, ADDRESS_UNIT};
 use npu_sim::timing::{simulate_path, Costs};
@@ -224,6 +224,7 @@ fn the_host_works_at_each_choice_of_stops() {
         [&one_core, &large, &large, &large],
         // Without an exchange, only the word `fixed` shows which loads can run early.
         [&one_core, &one_core, &one_core, &one_core],
+        [CHOICES, &one_core, CHOICES, CHOICES],
     ] {
         let kernels = texts.map(|text| Source::parse(text).expect("a source"));
         let [a, b, c, d] = kernels.each_ref().map(|k| Part::Run(k, &[]));

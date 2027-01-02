@@ -311,6 +311,36 @@ fn a_run_line_names_the_fixed_inputs() {
     assert!(error.contains("no input has the name v"), "{error}");
 }
 
+/// The same function. On cores 0 to 2, only one of the segments runs, and it is a different one on
+/// each core. All of them run on core 3, and only the last one gives the correct data.
+pub(crate) const CHOICES: &str = "kernel choices
+cores 4
+program_bytes 8192
+input x fp32[128, 16]
+fixed input w fp32[128, 16]
+output y fp32[128, 16]
+const words = sdma.words(1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0)
+let own = core * 32..+32
+segment {
+    keep runs = load (s32[4, 8] of words)[core, :]
+}
+for part in 0..3 {
+    when runs[part] {
+        segment {
+            a = load x[own, :]
+            b = load w[own, :]
+            buffer c fp32[32, 16]
+            if core == 3 && part < 2 {
+                c[:] = teng.add(b, a)
+            } else {
+                c[:] = teng.sub(b, a)
+            }
+            y[own, :] = store c
+        }
+    }
+}
+";
+
 /// The same function, in a segment that runs for each half.
 pub(crate) const HALVES: &str = "kernel halves
 program_bytes 8192
@@ -366,6 +396,7 @@ fn each_choice_of_commands_gives_the_data_of_the_commands_in_turn() {
     let after = gap(&one_core, 256);
     check_choices([&one_core, &one_core, &after, &after], true);
     check_choices([HALVES, &one_core, HALVES, SUBTRACT], true);
+    check_choices([CHOICES, &one_core, CHOICES, SUBTRACT], true);
     // The microcode of all commands does not fit in OCM, so each command copies its own.
     let large = SUBTRACT.replace("parts = 1", "parts = 32");
     let after_large = gap(&large, 256);
@@ -520,6 +551,19 @@ fn one_copy_has_the_microcode_of_a_segment_and_its_early_loads() {
         }
     }
     assert!(early > 0, "no early loads");
+}
+
+/// Each segment that can be the last one of its command has the loads for the next command.
+#[test]
+fn each_last_segment_has_early_loads() {
+    let kernel = Source::parse(CHOICES).expect("a source");
+    let block = Source::resident("k", &[&kernel; 2]).expect("a source");
+    let module = block.module(&["command_ahead=65536"]).expect("a module");
+    for core in &module.cores {
+        let streams = core.code.iter().flat_map(|code| &code.streams);
+        let is_load = |label: &str| label.contains(".core.") && label.ends_with(".near");
+        assert_eq!(streams.filter(|stream| is_load(&stream.label)).count(), 3);
+    }
 }
 
 #[test]
