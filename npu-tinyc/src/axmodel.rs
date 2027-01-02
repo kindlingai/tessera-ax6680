@@ -22,15 +22,15 @@ pub struct DotNeuSpan {
 }
 
 /// Located microcode stream inside one `NPUCoreInfo` entry of the FlatBuffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreStreamSpan {
     pub core_index: usize,
     /// Offset of the microcode stream bytes relative to the `.axmodel` file start.
     pub file_offset: usize,
     /// Total stream byte length (`vec_u32 * 8`).
     pub stream_len: usize,
-    /// Offset of the first dispatcher program in the stream.
-    pub programs_start: usize,
+    /// Offsets of the dispatcher programs in the stream, in the order of the FlatBuffer table.
+    pub programs: Vec<usize>,
 }
 
 pub(crate) fn read_varint(buf: &[u8], mut i: usize, end: usize) -> Result<(u64, usize), String> {
@@ -220,22 +220,22 @@ pub fn find_core_streams(axmodel: &[u8]) -> Result<Vec<CoreStreamSpan>, String> 
         if start + stream_len > fb.len() {
             return Err(format!("core {core_index} microcode is out of bounds"));
         }
-        let mut first_program = None::<usize>;
+        let mut programs = Vec::new();
         for program in fb_tables(fb, fb_follow(fb, microcode, MICROCODE_PROGRAMS)?)? {
             let offset = match fb_field(fb, program, PROGRAM_OFFSET)? {
                 Some(field) => fb_u32(fb, field)? as usize,
                 None => 0,
             };
-            first_program = Some(first_program.map_or(offset, |f| f.min(offset)));
+            programs.push(offset);
         }
-        let programs_start = first_program
-            .filter(|&at| at <= stream_len)
-            .ok_or_else(|| format!("core {core_index} has no dispatcher program"))?;
+        if programs.is_empty() {
+            return Err(format!("core {core_index} has no dispatcher program"));
+        }
         cores.push(CoreStreamSpan {
             core_index,
             file_offset: span.offset + start,
             stream_len,
-            programs_start,
+            programs,
         });
     }
     Ok(cores)
@@ -394,30 +394,31 @@ pub(crate) fn extend_history(history: &mut Vec<u8>, raw: &[u8]) {
     history.drain(..excess);
 }
 
-/// Decode the dispatcher programs of one core and the chunks that they load.
+/// Decode the dispatcher programs of one core and the chunks that they load. They have the order
+/// of `CoreImage::programs`.
 pub fn core_programs(axmodel: &[u8], core: &CoreStreamSpan) -> Result<Vec<Program>, String> {
     let stream = &axmodel[core.file_offset..core.file_offset + core.stream_len];
     let mut programs = Vec::new();
-    let mut insts = Vec::new();
-    let mut first = core.programs_start;
-    for (i, word) in stream[core.programs_start..].chunks_exact(8).enumerate() {
-        let inst = Inst(u64::from_le_bytes(word.try_into().expect("8 bytes"))).decode()?;
-        insts.push(inst);
-        if inst == Decoded::Exit {
-            let insts = std::mem::take(&mut insts);
-            programs.push(Program {
-                file_offset: core.file_offset + first,
-                chunks: load_chunks(stream, &insts)?,
-                insts,
-            });
-            first = core.programs_start + 8 * (i + 1);
+    for &start in &core.programs {
+        let code = stream.get(start..).ok_or("a program is out of bounds")?;
+        let mut insts = Vec::new();
+        for word in code.chunks_exact(8) {
+            insts.push(Inst(u64::from_le_bytes(word.try_into().expect("8 bytes"))).decode()?);
+            if insts.last() == Some(&Decoded::Exit) {
+                break;
+            }
         }
-    }
-    if insts.iter().any(|i| *i != Decoded::Nop) {
-        return Err(format!(
-            "core {} has a program without EXIT",
-            core.core_index
-        ));
+        if insts.last() != Some(&Decoded::Exit) {
+            return Err(format!(
+                "core {} has a program without EXIT",
+                core.core_index
+            ));
+        }
+        programs.push(Program {
+            file_offset: core.file_offset + start,
+            chunks: load_chunks(stream, &insts)?,
+            insts,
+        });
     }
     Ok(programs)
 }

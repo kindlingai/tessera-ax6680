@@ -1,11 +1,13 @@
 //! Resident blocks. The kernel stays on the device, and the host selects which commands of the
 //! block run. Each command is a kernel of its own, with addresses from a table.
 
+use super::jobs::S32;
 use super::parse::{Domain, Expr, ExprKind, Item, Stmt};
 use super::run::{Header, Machine};
 use super::value::{Dim, Place, Slice, Value};
 use crate::asm::{Argument, ChipAddress};
-use crate::compile::kernel::PROGRAM_BYTES;
+use crate::compile::ahead::{AheadLimits, BlockPart, CommandSegments};
+use crate::compile::kernel::{OCM_END, POINTER_BYTES, PROGRAM_BYTES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
@@ -15,10 +17,18 @@ type Result<T> = std::result::Result<T, String>;
 pub(super) const START: &str = "resident_start.mxk";
 pub(super) const COMMAND: &str = "resident_command.mxk";
 pub(super) const END: &str = "resident_end.mxk";
-pub(super) const FILES: [(&str, &str); 3] = [
+const TAKE: &str = "resident_take.mxk";
+const GIVE: &str = "resident_give.mxk";
+const PEEK: &str = "resident_peek.mxk";
+const EMPTY: &str = "resident_empty.mxk";
+pub(super) const FILES: [(&str, &str); 7] = [
     (START, include_str!("resident_start.mxk")),
     (COMMAND, include_str!("resident_command.mxk")),
     (END, include_str!("resident_end.mxk")),
+    (TAKE, include_str!("resident_take.mxk")),
+    (GIVE, include_str!("resident_give.mxk")),
+    (PEEK, include_str!("resident_peek.mxk")),
+    (EMPTY, include_str!("resident_empty.mxk")),
 ];
 
 /// Elements for the start, the flag to continue, and the number from the host.
@@ -36,7 +46,8 @@ pub struct Flag {
     pub count: u32,
 }
 
-/// One kernel that the host can select.
+/// One kernel or one stop that the host can select. A stop has no tensors, and `rows` is 0. The
+/// kernel gives the command back there and waits for the next one, which starts after the stop.
 #[derive(Clone, Debug)]
 pub struct Command {
     pub name: String,
@@ -81,8 +92,10 @@ pub struct Commands {
 #[derive(Clone, Debug)]
 pub(super) struct Selected {
     name: String,
-    file: String,
+    /// A stop has no file.
+    file: Option<String>,
     definitions: HashMap<String, Value>,
+    fixed: Vec<String>,
 }
 
 /// Where a kernel finds its tensors and flags, when a command runs it.
@@ -177,7 +190,14 @@ fn root_ceil(value: u32) -> u32 {
 }
 
 impl Machine<'_> {
-    pub fn select(&mut self, name: &str, file: &str, values: &[(String, Expr)]) -> Result<()> {
+    /// Add a command to the block. Without a file, it is a stop.
+    pub fn select(
+        &mut self,
+        name: &str,
+        file: Option<&str>,
+        values: &[(String, Expr)],
+        fixed: &[String],
+    ) -> Result<()> {
         let mut definitions = HashMap::new();
         for (parameter, value) in values {
             let value = self.eval(value)?;
@@ -189,14 +209,21 @@ impl Machine<'_> {
             }
         }
         let selected = self.selected.as_mut();
-        let selected = selected.ok_or("run must be in a resident block")?;
+        let selected = selected.ok_or(match file {
+            Some(_) => "run must be in a resident block",
+            None => "stop must be in a resident block",
+        })?;
+        if file.is_none() && self.whens > 0 {
+            return Err("a stop must not be in a when".into());
+        }
         if selected.iter().any(|s| s.name == name) {
             return Err(format!("the name {name} is in use"));
         }
         selected.push(Selected {
             name: name.into(),
-            file: file.into(),
+            file: file.map(Into::into),
             definitions,
+            fixed: fixed.to_vec(),
         });
         Ok(())
     }
@@ -220,11 +247,17 @@ impl Machine<'_> {
     }
 
     /// Run the kernel of a command with its own names and parameters.
-    fn run_selected(&mut self, selected: &Selected, bound: Option<Bound>) -> Result<Header> {
+    fn run_selected(
+        &mut self,
+        selected: &Selected,
+        file: &str,
+        bound: Option<Bound>,
+    ) -> Result<Header> {
         let cores = self.cores();
         let constants = std::mem::take(&mut self.header.constants);
         let header = Header {
             constants,
+            fixed_names: selected.fixed.clone(),
             ..Header::default()
         };
         let outer_header = std::mem::replace(&mut self.header, header);
@@ -238,7 +271,7 @@ impl Machine<'_> {
 
         let files = self.files;
         let result = self
-            .block(&files[&selected.file])
+            .block(&files[file])
             .and_then(|()| self.check_definitions())
             .and_then(|()| match self.cores() {
                 own if own == cores => Ok(()),
@@ -254,7 +287,13 @@ impl Machine<'_> {
         self.definitions = outer_definitions;
         let mut header = std::mem::replace(&mut self.header, outer_header);
         self.header.constants = std::mem::take(&mut header.constants);
+        let is_input = |name: &&String| header.inputs.iter().any(|i| i.name == **name);
+        let other = selected.fixed.iter().find(|name| !is_input(name));
         result
+            .and_then(|()| match other {
+                Some(name) => Err(format!("no input has the name {name}")),
+                None => Ok(()),
+            })
             .and_then(|()| self.channels.agree(chip))
             .map_err(|e| format!("command {}: {e}", selected.name))?;
         Ok(header)
@@ -275,6 +314,11 @@ impl Machine<'_> {
         if selected.is_empty() {
             return Err("a resident block needs one kernel or more".into());
         }
+        // The kernel waits for the host at the start of each pass.
+        let ends = [selected.first(), selected.last()];
+        if ends.iter().flatten().any(|one| one.file.is_none()) {
+            return Err("a stop must be between two commands".into());
+        }
         let own = &self.header;
         if !own.inputs.is_empty() || !own.outputs.is_empty() || !self.kernel.segments().is_empty() {
             return Err(
@@ -284,12 +328,39 @@ impl Machine<'_> {
         let count = selected.len() as u32;
         let group = self.block_param("command_group", root_ceil(count), 1..=count)?;
         let chain = self.block_param("command_chain", 0, 0..=1)? > 0;
+        let merge = self.block_param("command_merge", 1, 0..=1)? > 0;
+        let early = u32::from(!self.kernel.late_copy());
+        let early = self.block_param("early_copy", early, 0..=1)? > 0;
+        self.kernel.set_late_copy(!early);
+        let near = self.bytes_of_commands("command_ahead", count)?;
+        let has_near = near.iter().any(|&bytes| bytes > 0);
+        if has_near && !(merge && early) {
+            return Err("command_ahead needs command_merge = 1 and early_copy = 1".into());
+        }
+        let most_stop = self.block_param("stop_ahead", 0, 0..=OCM_END)?;
+        if most_stop > 0 && !(chain && merge && early) {
+            let needs = "command_chain = 1, command_merge = 1 and early_copy = 1";
+            return Err(format!("stop_ahead needs {needs}"));
+        }
+        let far = self.bytes_of_commands("command_far", count)?;
+        if !has_near && far.iter().any(|&bytes| bytes > 0) {
+            return Err("command_far needs command_ahead".into());
+        }
         let commands = match self.commands {
             Some(commands) => commands.clone(),
             None => {
                 let mut headers = Vec::new();
                 for one in &selected {
-                    let header = self.run_selected(one, None)?;
+                    let Some(file) = &one.file else {
+                        let cores = Some(self.cores());
+                        let stop = Header {
+                            cores,
+                            ..Header::default()
+                        };
+                        headers.push((one.name.clone(), stop));
+                        continue;
+                    };
+                    let header = self.run_selected(one, file, None)?;
                     let bytes = header.program_bytes.unwrap_or(PROGRAM_BYTES);
                     self.header.program_bytes = self.header.program_bytes.max(Some(bytes));
                     headers.push((one.name.clone(), header));
@@ -303,14 +374,47 @@ impl Machine<'_> {
         self.define("command_next", Value::Int(next.into()), 0)?;
         self.fixed_block(START)?;
         self.header.channels = commands.channels;
+        if commands.channels > 0 && selected.iter().any(|one| one.file.is_none()) {
+            return Err("a resident block with channels cannot have a stop".into());
+        }
         if self.module.is_some() {
+            let words = self.allocate(S32, &[commands.words], true)?;
+            self.define("words", Value::Tensor(words), 0)?;
+            self.fixed_block(TAKE)?;
             self.start_loops(&commands)?;
+            // With loads of the next command, its table must not use the OCM of this one.
+            let is_stop = |at: usize| selected[at].file.is_none();
+            let mut tables = Vec::new();
+            for (at, command) in commands.commands.iter().enumerate() {
+                let after_stop = (at.saturating_sub(2)..at).any(is_stop);
+                let has_loads = has_near || (most_stop > 0 && after_stop);
+                tables.push(match has_loads && !is_stop(at) {
+                    true => Some(self.allocate(S32, &[command.rows, 2], true)?),
+                    false => None,
+                });
+            }
+            let (mut ran, mut count) = (Vec::new(), 0);
             let all: Vec<_> = selected.iter().zip(&commands.commands).collect();
             for some in all.chunks(group as usize) {
                 let (_, first) = some[0];
-                let run = |machine: &mut Self| {
+                let mut run = |machine: &mut Self| {
                     for (one, command) in some {
-                        machine.run_command(one, command)?;
+                        let at = ran.len();
+                        let Some(file) = &one.file else {
+                            ran.push(machine.stop(command, most_stop > 0)?);
+                            continue;
+                        };
+                        // The tensors of two commands start at different ends of OCM.
+                        let table = tables[at].as_ref();
+                        let has_loads = table.is_some();
+                        machine.kernel.divide_small(has_loads);
+                        machine.kernel.set_reversed(has_loads && count % 2 == 1);
+                        count += 1;
+                        let ran_command =
+                            machine.run_command(at, (one, file), command, merge, table)?;
+                        ran.push(BlockPart::Command(ran_command));
+                        machine.kernel.set_reversed(false);
+                        machine.kernel.divide_small(false);
                     }
                     Ok(())
                 };
@@ -319,9 +423,14 @@ impl Machine<'_> {
                     _ => run(self)?,
                 }
             }
-        }
-        if self.module.is_some() {
+            let limits = AheadLimits {
+                near,
+                far,
+                stop: most_stop,
+            };
+            self.kernel.load_ahead(&ran, &limits);
             self.end_loops(&commands)?;
+            self.fixed_block(GIVE)?;
         }
         self.header.commands = Some(commands);
         self.fixed_block(END)
@@ -339,19 +448,68 @@ impl Machine<'_> {
         self.when(|machine| machine.command_word(word), run)
     }
 
-    fn run_command(&mut self, selected: &Selected, command: &Command) -> Result<()> {
+    /// Give the command back and wait for the next one, if the command selects this stop.
+    /// With `loads`, a segment before the wait can load data for the commands after the stop.
+    fn stop(&mut self, command: &Command, loads: bool) -> Result<BlockPart> {
+        let word = command.select.last().ok_or("a stop has no element")?;
+        let first = self.kernel.segments().len();
+        let mut host = first;
+        self.when_word(*word, |machine| {
+            machine.fixed_block(GIVE)?;
+            if loads {
+                machine.fixed_block(PEEK)?;
+                host = machine.kernel.segments().len();
+                machine.fixed_block(EMPTY)?;
+            }
+            machine.fixed_block(TAKE)?;
+            if loads {
+                // The tests for the loads need the command that TAKE got.
+                machine.fixed_block(EMPTY)?;
+            }
+            Ok(())
+        })?;
+        Ok(BlockPart::Stop {
+            segments: first..self.kernel.segments().len(),
+            host,
+        })
+    }
+
+    fn run_command(
+        &mut self,
+        position: usize,
+        (selected, file): (&Selected, &str),
+        command: &Command,
+        merge: bool,
+        table: Option<&Slice>,
+    ) -> Result<CommandSegments> {
         let word = command.select.last().ok_or("a command has no element")?;
+        let first = self.kernel.segments().len();
+        let mut words = Vec::new();
+        for &word in &command.select {
+            words.push(self.command_word(word)?.address()?);
+        }
+        let mut loaded = None;
+        let mut fixed = Vec::new();
         self.when_word(*word, |machine| {
             let scope = machine.innermost();
+            let table = match table {
+                Some(table) => table.clone(),
+                None => machine.allocate(S32, &[command.rows, 2], true)?,
+            };
+            loaded = Some(table.ocm()?);
+            machine.define("command_table", Value::Tensor(table.clone()), scope)?;
             for (name, value) in [
                 ("command_rows", command.rows),
                 ("command_address", command.table),
+                ("command_cores", command.cores),
             ] {
                 machine.define(name, Value::Int(value.into()), scope)?;
             }
             machine.fixed_block(COMMAND)?;
-            let table = machine.find("command_table").cloned();
-            let table = table.ok_or("the command has no table")?.tensor()?;
+            let positions = machine.channels.positions();
+            if machine.core >= command.cores {
+                return machine.channels.end_command(&positions, command.table);
+            }
             let mut flags = machine.command_word(0)?;
             // The flags are next to each other from the first one.
             flags.dims = vec![Dim {
@@ -361,18 +519,53 @@ impl Machine<'_> {
             if let Some(first) = command.flags.first() {
                 flags.start_bits += u64::from(first.word * u32::BITS);
             }
-            let positions = machine.channels.positions();
             let bound = Bound {
                 table,
                 flags,
                 arguments: command.inputs.len() + command.outputs.len(),
                 remote: command.remote.clone(),
             };
-            if machine.core < command.cores {
-                machine.run_selected(selected, Some(bound))?;
-            }
+            machine.continues = merge;
+            let pointer_at = bound.table.address()?;
+            let header = machine.run_selected(selected, file, Some(bound))?;
+            machine.continues = false;
+            let rows = header.fixed.iter().map(|&row| row as u32);
+            fixed.extend(rows.map(|row| pointer_at + row * POINTER_BYTES));
             machine.channels.end_command(&positions, command.table)
+        })?;
+        Ok(CommandSegments {
+            position: i32::try_from(position).map_err(|_| "too many commands")?,
+            segments: first..self.kernel.segments().len(),
+            words,
+            table: loaded.ok_or("the command has no table")?,
+            fixed,
         })
+    }
+
+    /// A number of bytes for each command: one number for all, or a list.
+    fn bytes_of_commands(&mut self, name: &str, count: u32) -> Result<Vec<u32>> {
+        if !matches!(self.definitions.get(name), Some(Value::List(_))) {
+            let bytes = self.block_param(name, 0, 0..=OCM_END)?;
+            return Ok(vec![bytes; count as usize]);
+        }
+        let zero = Expr {
+            kind: ExprKind::Int(0),
+        };
+        let zeros = Expr {
+            kind: ExprKind::List(vec![zero; count as usize]),
+        };
+        self.param(name, &zeros, &Domain::Any)?;
+        let Some(Value::List(values)) = self.find(name) else {
+            return Err(format!("{name} is not a list"));
+        };
+        let most = OCM_END as f32;
+        let is_size = |value: &f32| value.fract() == 0.0 && (0.0..=most).contains(value);
+        if !values.iter().all(is_size) {
+            return Err(format!(
+                "{name} has a number that is not from 0 to {OCM_END}"
+            ));
+        }
+        Ok(values.iter().map(|&value| value as u32).collect())
     }
 
     /// A parameter of the block. The default of `command_group` gives the smallest number of

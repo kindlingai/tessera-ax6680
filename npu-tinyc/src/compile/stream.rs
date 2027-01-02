@@ -257,7 +257,7 @@ impl Stream {
 
     /// Whether the stream waited for this value of a sync register.
     pub fn has_waited_for(&self, reg: u16, value: u16) -> bool {
-        self.awaited.get(&reg).is_some_and(|&last| last >= value)
+        value == 0 || self.awaited.get(&reg).is_some_and(|&last| last >= value)
     }
 
     /// Record that a sync register has this value when the next instruction runs.

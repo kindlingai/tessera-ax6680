@@ -121,6 +121,30 @@ resident {
 
 `npu-tinyc commands` lists the words and the tensors of each command.
 
+A core copies the microcode of the next segment while a segment runs, and a command loads its
+addresses in the first segment of its kernel. `-D early_copy=0` and `-D command_merge=0` turn these
+off, to find the cause of a problem on a chip.
+
+The units that load data can also work for the next command. A kernel of the block must not write
+that data, so name the inputs that do not change after `fixed`:
+
+```
+run product = "matmul_nvfp4.mxk" (n_cores = 4, batch = 64, outputs = 2048) fixed w, scales
+```
+
+A file can also say `fixed input w ...`. With `-D command_ahead=130000`, the first loads of `fixed`
+inputs and constants run at the end of the command before, with at most this number of bytes for
+each unit. A list has one number for each command and stop of the block, such as
+`-D "command_ahead=[0, 130000, 0]"`: the second command loads early. `-D command_far=65536` loads
+more of them one command earlier. The best limits depend on the kernels, so measure some with
+`npu-sim`.
+
+`stop NAME` between two `run` lines is a place where the kernel can wait for the host. The host
+selects it like a command. The kernel gives the command back there, and the next one starts after
+the stop. With `-D command_chain=1 -D stop_ahead=400000`, the kernel loads `fixed` inputs of the
+next two commands while it waits. The host must then write the command after a stop before the
+kernel gets there.
+
 **A kernel can be one file.** `npu-tinyc flatten` puts a kernel, the files that it includes and the values of its parameters in one `.mxk` file. The first line has the values, such as `kernel swiglu (rows = 64, width = 2048)`.
 
 ## Example Kernels

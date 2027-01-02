@@ -121,6 +121,33 @@ fn the_simulator_finds_a_write_without_an_order() {
     simulator.run();
 }
 
+#[test]
+#[should_panic(expected = "does not wait for a write of the microcode copy of program")]
+fn the_simulator_finds_a_copy_over_microcode_that_runs() {
+    let source = "kernel k
+input x fp32[1, 8]
+output y fp32[1, 8]
+segment {
+    keep h = load x
+}
+segment {
+    y[:] = store h
+}";
+    let module = |source: &str| {
+        let module = Source::parse(source).and_then(|source| source.module(&[]));
+        module.expect("a module")
+    };
+    let late = module(&source.replacen('\n', "\nearly_copy 0\n", 1));
+    assert_eq!(late.cores[0].code[0].ocm, late.cores[0].code[1].ocm);
+    let mut module = module(source);
+    let code = &mut module.cores[0].code;
+    assert_ne!(code[0].ocm, code[1].ocm);
+    code[1].ocm = code[0].ocm.clone();
+    let mut simulator = Simulator::new(&module);
+    simulator.set("x", &[0; 32]);
+    simulator.run();
+}
+
 /// These rules are from measurements on a maix2027.
 #[test]
 fn sums_round_as_on_the_chip() {

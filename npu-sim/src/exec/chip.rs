@@ -3,7 +3,7 @@
 use super::conv::Conv;
 use super::dau;
 use super::dram::{add_range, AddressSpace, Dram, KERNEL_MEMORY};
-use super::order::{program_thread, stream_thread, Access, Clock, Order};
+use super::order::{copy_thread, program_thread, stream_thread, Access, Clock, Order, PROGRAMS};
 use super::teng::Teng;
 use super::transfer::{ocm_range, Fifo, Transfer, BEAT};
 use crate::timing::unit::{
@@ -18,6 +18,7 @@ use npu_tinyc::isa::{AddType, Decoded, EuId, Inst, SyncOp};
 use npu_tinyc::lz;
 use npu_tinyc::regs::{conv_core, dispatcher, sdma_core, unit};
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 
 const OCM_BYTES: usize = 0x70_0000;
 /// A kernel must not use the contents of OCM from before its start. This byte makes NaN in all
@@ -170,6 +171,9 @@ impl<'a> Launch<'a> {
         }
         let mut cores = Vec::new();
         for (image, programs) in kernel.image.cores.iter().zip(&kernel.programs) {
+            if programs.len() > PROGRAMS {
+                return Err(format!("a core has more than {PROGRAMS} programs"));
+            }
             let table = kernel.pointer_table(image, arguments)?;
             let mut ocm = vec![OCM_POISON; OCM_BYTES];
             ocm[..table.len()].copy_from_slice(&table);
@@ -448,9 +452,13 @@ impl<'a> Dispatcher<'a> {
                 | Decoded::Sleep { .. } => {}
                 Decoded::Wait { disable } => {
                     const IGNORE_UNITS: u8 = 1;
+                    const IGNORE_COPY: u8 = 2;
                     let idle = self.units.iter().all(|(_, unit)| unit.is_idle());
                     if disable & IGNORE_UNITS == 0 && !idle {
                         return Ok(progress);
+                    }
+                    if disable & IGNORE_COPY == 0 {
+                        outside.order.follow(thread, copy_thread(index));
                     }
                     if disable & IGNORE_UNITS == 0 {
                         for (eu, unit) in &self.units {
@@ -483,11 +491,18 @@ impl<'a> Dispatcher<'a> {
                 Decoded::Ldi { eu, addr, value } => {
                     self.regs.insert((eu, addr), value);
                     if (eu, addr) == (0, dispatcher::IDMA_START) {
-                        self.copy_microcode(code, outside.ocm)?;
+                        let range = self.copy_microcode(code, outside.ocm)?;
+                        let copy = copy_thread(index);
+                        outside.order.follow(copy, thread);
+                        outside.order.tick(copy)?;
+                        outside.order.access(copy, Access::Write, &range)?;
                     } else if eu != 0 && addr == unit::DOORBELL {
-                        self.start_streams(eu, value, outside.ocm)?;
-                        for slot in (0..32).filter(|slot| value & (1 << slot) != 0) {
-                            outside.order.follow(stream_thread(eu, slot), thread);
+                        // A stream reads its microcode until it ends.
+                        for (slot, range) in self.start_streams(eu, value, outside.ocm)? {
+                            let stream = stream_thread(eu, slot);
+                            outside.order.follow(stream, thread);
+                            outside.order.tick(stream)?;
+                            outside.order.access(stream, Access::Read, &range)?;
                         }
                     }
                 }
@@ -540,8 +555,8 @@ impl<'a> Dispatcher<'a> {
         value.ok_or_else(|| format!("register {addr:#x} of {} has no value", eu_name(eu)))
     }
 
-    /// Decompress microcode from DRAM to OCM.
-    fn copy_microcode(&mut self, code: &[u8], ocm: &mut [u8]) -> Result<(), String> {
+    /// Decompress microcode from DRAM to OCM. Gives its place.
+    fn copy_microcode(&mut self, code: &[u8], ocm: &mut [u8]) -> Result<Range<usize>, String> {
         let reg = |addr| self.reg(0, addr);
         for base in [
             dispatcher::IDMA_SRC_BASE_LO,
@@ -572,29 +587,36 @@ impl<'a> Dispatcher<'a> {
             return Err("the microcode has an incorrect length or CRC".into());
         }
         let range = ocm_range(ocm, reg(dispatcher::IDMA_DST)?, raw.len())?;
-        ocm[range].copy_from_slice(&raw);
+        ocm[range.clone()].copy_from_slice(&raw);
         self.history.extend_from_slice(&raw);
         let excess = self.history.len().saturating_sub(lz::WINDOW);
         self.history.drain(..excess);
-        Ok(())
+        Ok(range)
     }
 
-    /// Queue the code of the streams that the doorbell bits select.
-    fn start_streams(&mut self, eu: u8, doorbell: u32, ocm: &[u8]) -> Result<(), String> {
+    /// Queue the code of the streams that the doorbell bits select. Gives the place of each code.
+    fn start_streams(
+        &mut self,
+        eu: u8,
+        doorbell: u32,
+        ocm: &[u8],
+    ) -> Result<Vec<(usize, Range<usize>)>, String> {
         const FIFO_REGS: u8 = unit::FIFO1_ADDRESS - unit::FIFO0_ADDRESS;
         const LINE: u32 = 32;
         let base = self.reg(eu, unit::OCM_BASE)?;
         let mut started = Vec::new();
+        let mut places = Vec::new();
         for slot in (0..32u8).filter(|slot| doorbell & (1 << slot) != 0) {
             let fifo = unit::FIFO0_ADDRESS + FIFO_REGS * slot;
             let address = self.reg(eu, fifo)?.wrapping_mul(LINE);
             let bytes = (self.reg(eu, fifo + 1)? + 1) * LINE;
             let range = ocm_range(ocm, address, bytes as usize)?;
             let mut insts = Vec::new();
-            for word in ocm[range].chunks_exact(8) {
+            for word in ocm[range.clone()].chunks_exact(8) {
                 insts.push(Inst(u64::from_le_bytes(word.try_into().expect("8 bytes"))).decode()?);
             }
             started.push((slot as usize, insts));
+            places.push((slot as usize, range));
         }
         let known = self.units.iter().position(|(index, _)| *index == eu);
         let index = match known {
@@ -614,7 +636,7 @@ impl<'a> Dispatcher<'a> {
             let stream = stream.ok_or_else(|| format!("{} has no stream {slot}", eu_name(eu)))?;
             stream.queue.extend(insts);
         }
-        Ok(())
+        Ok(places)
     }
 }
 

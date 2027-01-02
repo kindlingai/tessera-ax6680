@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// The streams of all units, then the dispatcher programs.
+/// The streams of all units, then the dispatcher programs, then the microcode copies of each one.
 const THREADS: usize = 96;
 /// Reads of the same bytes that the check remembers.
 const READS: usize = 4;
@@ -234,6 +234,8 @@ impl Order {
 
 const SLOTS: usize = 5;
 const UNITS: usize = 16;
+/// The most dispatcher programs of a core.
+pub const PROGRAMS: usize = (THREADS - UNITS * SLOTS) / 2;
 
 pub fn stream_thread(eu: u8, slot: usize) -> usize {
     eu as usize * SLOTS + slot
@@ -243,8 +245,16 @@ pub fn program_thread(index: usize) -> usize {
     UNITS * SLOTS + index
 }
 
+/// The microcode copies of a dispatcher program.
+pub fn copy_thread(program: usize) -> usize {
+    program_thread(PROGRAMS + program)
+}
+
 fn thread_name(thread: usize) -> String {
     match thread.checked_sub(UNITS * SLOTS) {
+        Some(copy) if copy >= PROGRAMS => {
+            format!("the microcode copy of program {}", copy - PROGRAMS)
+        }
         Some(program) => format!("program {program}"),
         None => {
             let unit = super::chip::eu_name((thread / SLOTS) as u8);

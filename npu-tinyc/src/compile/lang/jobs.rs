@@ -289,10 +289,10 @@ impl Machine<'_> {
         }
         let unit = self.unit("sdma", &SDMA_UNITS, call.unit.as_ref())?;
         // Another core can write the data at a loaded address.
-        let loaded = matches!(
-            from.whole().place,
-            Place::At(..) | Place::From(RowsOf::At(..), ..)
-        );
+        let loaded = match from.whole().place {
+            Place::At(..) | Place::From(RowsOf::At(..), ..) => !self.is_fixed(from),
+            _ => false,
+        };
         let after = self.exchanged.filter(|_| is_output || loaded);
         let to = self.target(target, from.element, &from.shape(), keep)?;
         let (mut source, view) = copy_views(from, &to)?;
@@ -321,6 +321,16 @@ impl Machine<'_> {
         Ok(to)
     }
 
+    /// Whether the data is in an input that no kernel of a resident block writes.
+    fn is_fixed(&self, slice: &Slice) -> bool {
+        let place = match slice.whole().place {
+            Place::From(rows_of, ..) => rows_of.place(),
+            place => place,
+        };
+        let row = self.bound.as_ref().and_then(|bound| bound.row(place));
+        row.is_some_and(|row| self.header.fixed.contains(&row))
+    }
+
     fn store(&mut self, call: &Call, from: &Slice, target: Slice) -> Result<Slice> {
         let module = self.module.ok_or("a store must be in a segment")?;
         let argument = match target.whole().place {
@@ -337,13 +347,16 @@ impl Machine<'_> {
         let from = read(from, source)?;
         let job = if let Place::Selected(selection) = target.place {
             let rows = self.selected_rows(&target, selection)?;
-            Job::Scatter { from, rows }
+            let after = self.exchanged;
+            Job::Scatter { from, rows, after }
         } else {
             let (address, offset, _) = self.dram_address(&target)?;
             Job::Store {
                 from,
                 to: address,
                 offset,
+                // Another core can still load the data that this replaces.
+                after: self.exchanged,
                 target: view,
             }
         };

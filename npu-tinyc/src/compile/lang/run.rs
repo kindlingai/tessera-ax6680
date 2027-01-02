@@ -45,6 +45,15 @@ pub struct Source {
     files: Files,
 }
 
+/// A part of a resident block.
+#[derive(Clone, Copy, Debug)]
+pub enum Part<'a> {
+    /// A kernel, and the names of its inputs that do not change while the block runs.
+    Run(&'a Source, &'a [String]),
+    /// The kernel can wait for the host here.
+    Stop,
+}
+
 type Files = HashMap<String, Vec<Stmt>>;
 
 /// Add the files that the statements include. `read` gives the text of a file.
@@ -93,6 +102,10 @@ fn fixed_files() -> Result<Files> {
 pub(super) struct Header {
     pub cores: Option<u32>,
     pub inputs: Vec<Argument>,
+    /// Inputs that no kernel of a resident block writes.
+    pub fixed: HashSet<usize>,
+    /// The names of more such inputs, from the block.
+    pub fixed_names: Vec<String>,
     pub outputs: Vec<Argument>,
     pub constants: Vec<Constant>,
     pub params: Vec<Param>,
@@ -137,11 +150,24 @@ impl Source {
     /// A kernel with a `resident` block that runs `kernels` in this order. No kernel uses other
     /// files. The command of kernel `i` has the name `k<i>`.
     pub fn resident(name: &str, kernels: &[&Self]) -> Result<Self> {
+        let parts: Vec<_> = kernels
+            .iter()
+            .map(|kernel| Part::Run(kernel, &[]))
+            .collect();
+        Self::resident_parts(name, &parts)
+    }
+
+    /// The same with stops. Part `i` has the name `k<i>`.
+    pub fn resident_parts(name: &str, parts: &[Part]) -> Result<Self> {
         let mut files = fixed_files()?;
         let mut cores = 1;
         let mut commands = Vec::new();
-        for (i, kernel) in kernels.iter().enumerate() {
+        for (i, part) in parts.iter().enumerate() {
             let name = format!("k{i}");
+            let Part::Run(kernel, fixed) = part else {
+                commands.push(StmtKind::Stop(name));
+                continue;
+            };
             if kernel.files.len() > FILES.len() {
                 return Err(format!("{name} uses other files"));
             }
@@ -151,6 +177,7 @@ impl Source {
                 name: name.clone(),
                 file: name,
                 definitions: Vec::new(),
+                fixed: fixed.to_vec(),
             });
         }
         let statement = |kind| Stmt { line: 0, kind };
@@ -329,6 +356,12 @@ pub(super) struct Machine<'a> {
     pub agreed: HashSet<TensorId>,
     /// Outputs that this segment has stored.
     pub stored: HashSet<usize>,
+    /// The next segment continues the last one, if it is not in a `when` of its kernel. The last
+    /// one has only an exchange and loads of kept tensors.
+    pub continues: bool,
+    /// The segment continues one with an exchange and can also have its own. Each core does both,
+    /// because another core can have its own exchange in a later segment.
+    first_exchange: bool,
     pub channels: Channels,
 }
 
@@ -449,6 +482,8 @@ impl<'a> Machine<'a> {
             exchanged: None,
             agreed: HashSet::new(),
             stored: HashSet::new(),
+            continues: false,
+            first_exchange: false,
             channels: Channels::default(),
         }
     }
@@ -530,7 +565,7 @@ impl<'a> Machine<'a> {
     /// that the statements kept.
     fn inner(&mut self, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         self.scopes.push(HashMap::new());
-        let kept = self.kernel.kept_bytes();
+        let kept = self.kernel.kept();
         let result = run(self);
         if !self.in_segment {
             self.kernel.release_kept(kept);
@@ -601,15 +636,13 @@ impl<'a> Machine<'a> {
                 Ok(())
             }
             StmtKind::Compress(value) => {
-                if self.bound.is_some() {
-                    return Err("a command cannot select the compression".into());
-                }
-                let stored = match self.eval(value)?.int()? {
-                    0 => true,
-                    1 => false,
-                    other => return Err(format!("compress has the value {other}: use 0 or 1")),
-                };
-                self.kernel.set_stored(stored);
+                let compress = self.switch("compress", value)?;
+                self.kernel.set_stored(!compress);
+                Ok(())
+            }
+            StmtKind::EarlyCopy(value) => {
+                let early = self.switch("early_copy", value)?;
+                self.kernel.set_late_copy(!early);
                 Ok(())
             }
             StmtKind::ProgramBytes(bytes) => {
@@ -629,10 +662,20 @@ impl<'a> Machine<'a> {
             } => self.define_constant(name, function, operands),
             StmtKind::Argument {
                 input,
+                fixed,
                 name,
                 index,
                 shape,
-            } => self.argument(*input, name, index.as_ref(), shape),
+            } => {
+                let row = self.header.inputs.len();
+                self.argument(*input, name, index.as_ref(), shape)?;
+                let header = &mut self.header;
+                let is_named = |i: &Argument| header.fixed_names.contains(&i.name);
+                if *fixed || header.inputs.get(row).is_some_and(is_named) {
+                    header.fixed.insert(row);
+                }
+                Ok(())
+            }
             StmtKind::Include(name) => {
                 let files = self.files;
                 self.block(&files[name]).map_err(|e| format!("{name}: {e}"))
@@ -642,7 +685,9 @@ impl<'a> Machine<'a> {
                 name,
                 file,
                 definitions,
-            } => self.select(name, file, definitions),
+                fixed,
+            } => self.select(name, Some(file), definitions, fixed),
+            StmtKind::Stop(name) => self.select(name, None, &[], &[]),
             StmtKind::Flag { name, count } => {
                 let count = count.as_ref().map(|c| self.eval(c)?.size()).transpose()?;
                 self.flag(name, count.unwrap_or(1))
@@ -743,7 +788,7 @@ impl<'a> Machine<'a> {
         let outer = self.scopes.split_off(1);
         let segment_scope = self.segment_scope.take();
         self.scopes.push(arguments);
-        let kept = self.kernel.kept_bytes();
+        let kept = self.kernel.kept();
         let result = self.block(&body);
         if !self.in_segment {
             self.kernel.release_kept(kept);
@@ -926,6 +971,18 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// The value of a setting of the full kernel.
+    fn switch(&mut self, name: &str, value: &Expr) -> Result<bool> {
+        if self.bound.is_some() {
+            return Err(format!("a command cannot set {name}"));
+        }
+        match self.eval(value)?.int()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(format!("{name} has the value {other}: use 0 or 1")),
+        }
+    }
+
     fn segment(&mut self, until: Option<&Expr>, body: &[Stmt]) -> Result<()> {
         if self.kernel.repeat().is_some() {
             return Err("all segments must be before the repeat".into());
@@ -933,11 +990,19 @@ impl<'a> Machine<'a> {
         let Some(module) = self.module else {
             return self.define_kept(body);
         };
-        self.kernel.next_segment();
+        let segments = self.kernel.segments().len();
+        let continues = std::mem::take(&mut self.continues)
+            && self.whens == 0
+            && until.is_none()
+            && !self.kernel.channels().contains_key(&segments);
+        if !continues {
+            self.kernel.next_segment();
+            self.exchanged = None;
+        }
+        self.first_exchange = continues && self.exchanged.is_some();
         self.in_segment = true;
         self.placed.clear();
         self.turns.clear();
-        self.exchanged = None;
         self.stored.clear();
         let exchanges = self.exchanges;
         self.segment_scope = Some(self.innermost());
@@ -983,6 +1048,7 @@ impl<'a> Machine<'a> {
     ) -> Result<()> {
         let (first, exchanges) = (self.kernel.segments().len(), self.exchanges);
         let positions = self.channels.positions();
+        self.continues = false;
         self.whens += 1;
         let result = self.inner(body);
         self.whens -= 1;
@@ -1032,7 +1098,8 @@ impl<'a> Machine<'a> {
         if cores == 1 {
             return Err("a kernel with one core has no exchange".into());
         }
-        if !self.stored.is_empty() || self.exchanged.is_some() {
+        let first = std::mem::take(&mut self.first_exchange);
+        if !self.stored.is_empty() || self.exchanged.is_some() && !first {
             return Err("an exchange must be before the stores of its segment".into());
         }
         self.exchanges += 1;

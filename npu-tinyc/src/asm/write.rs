@@ -1,7 +1,7 @@
 //! Assembles a module to an `.axmodel`.
 
 use super::container::{self, CoreCode, LinkCode, ProgramSpan, CORE_SHARED_MEMORY};
-use super::{link, Code, Copy, Core, Link, Module, Statement, Symbol, LINE_BYTES, LINE_INSTS};
+use super::{link, Code, Copy, Core, Link, Module, Statement, Symbol, LINE_BYTES};
 use crate::axmodel::{compressed_crc, crc32_mpeg2, extend_history};
 use crate::isa::{Decoded, Inst};
 use crate::lz;
@@ -307,12 +307,7 @@ fn assemble_core(core: &Core) -> Result<CoreCode, String> {
 /// it is here too.
 fn module_program(layout: &Layout, at: usize) -> Result<ModuleProgram, String> {
     let statements = &layout.core.programs[at].statements;
-    let before = &layout.core.programs[..at];
-    let fill = before.last().map_or(0, |program| {
-        let len = program.statements.len();
-        len.next_multiple_of(LINE_INSTS) - len
-    });
-    let mut insts = vec![Decoded::Nop; fill];
+    let mut insts = Vec::new();
     let mut copies = Vec::new();
     let (mut source, mut dst) = (None, None);
     for (at, statement) in statements.iter().enumerate() {
@@ -353,7 +348,10 @@ pub fn module_programs(module: &Module) -> Result<Vec<Vec<ModuleProgram>>, Strin
         let error = |e: String| format!("core {index}: {e}");
         check_programs(core).map_err(error)?;
         let layout = Layout::new(core).map_err(error)?;
-        let programs = (0..core.programs.len()).map(|at| module_program(&layout, at));
+        // The order of the programs in a file.
+        let mut order = Vec::from_iter(0..core.programs.len());
+        order.sort_by_key(|&at| core.programs[at].vnpu);
+        let programs = order.into_iter().map(|at| module_program(&layout, at));
         cores.push(programs.collect::<Result<_, _>>().map_err(error)?);
     }
     Ok(cores)
