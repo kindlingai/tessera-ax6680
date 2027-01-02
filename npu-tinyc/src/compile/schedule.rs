@@ -1123,9 +1123,17 @@ impl ProgramCode<'_> {
         }
     }
 
-    /// Copy the microcode of a segment. No unit uses its place.
+    /// Copy the microcode of a segment. No unit uses its place. With `kept`, a segment without
+    /// microcode for this program gives its time to the next one that has some.
     fn copy_segment(&self, segment: usize) -> Vec<Statement> {
-        self.sections(segment).iter().flat_map(copy).collect()
+        let mut segments = segment..self.segments.len();
+        let has_code = |&s: &usize| !self.sections(s).is_empty();
+        let segment = match self.kept {
+            true => segments.find(has_code),
+            false => Some(segment),
+        };
+        let sections = segment.map_or(&[][..], |s| self.sections(s));
+        sections.iter().flat_map(copy).collect()
     }
 
     /// A copy when the microcode of a different segment can be on its way to the same place.
@@ -1152,8 +1160,10 @@ impl ProgramCode<'_> {
     /// Copy the microcode of the next segment during this one.
     fn copy_early(&self, segment: usize) -> Vec<Statement> {
         match self.next[segment] {
-            // The first segment is in OCM from the start of the program.
+            // The first microcode is in OCM from the start of the program.
             Some(0) if self.kept => Vec::new(),
+            // The copy for the next segment can be on its way.
+            _ if self.kept && self.sections(segment).is_empty() => Vec::new(),
             Some(next) if self.early[segment] && self.ahead_in(segment).is_none() => {
                 self.unless_kept(self.copy_segment(next), format!("early{segment}"))
             }
@@ -1443,7 +1453,8 @@ fn program(code: &ProgramCode) -> Program {
             statements.extend(code.copy_segment(number));
             statements.push(Inst::barrier().into());
         }
-        if has_loads || !code.stays {
+        let has_copy = !code.kept || !code.sections(number).is_empty();
+        if has_loads || (!code.stays && has_copy) {
             statements.push(Inst::wait_idle(WAIT_IDMA).into());
         }
         if has_loads {
