@@ -9,7 +9,7 @@ use crate::compile::channel::link;
 use crate::compile::fused::{exchange, shared_regions};
 use crate::compile::kernel::{Kernel, Repeat, TensorId, OCM_END, OCM_START};
 use crate::compile::matmul::Placed;
-use crate::compile::schedule::schedule;
+use crate::compile::schedule::{schedule, EarlyCheck};
 use crate::isa::EuId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -232,7 +232,8 @@ impl Source {
             if let Some(bytes) = program_bytes {
                 machine.kernel.set_program_bytes(bytes)?;
             }
-            machine.block(&self.statements)?;
+            let result = machine.block(&self.statements);
+            machine.refused.map_or(result, Err)?;
             let own = machine.channels.programs;
             if own.is_empty() && machine.kernel.segments().is_empty() {
                 return Err("the kernel has no segment and no channel".into());
@@ -300,6 +301,9 @@ pub(super) struct Machine<'a> {
     pub core: u32,
     pub header: Header,
     pub kernel: Kernel,
+    check: EarlyCheck,
+    /// The error of a kernel that is too large. It is not about one line.
+    refused: Option<String>,
     /// Names, from the outermost block to the innermost block.
     pub scopes: Vec<HashMap<String, Value>>,
     in_segment: bool,
@@ -429,6 +433,8 @@ impl<'a> Machine<'a> {
             core,
             header,
             kernel: Kernel::default(),
+            check: EarlyCheck::default(),
+            refused: None,
             scopes: vec![HashMap::new()],
             in_segment: false,
             segment_scope: None,
@@ -924,9 +930,9 @@ impl<'a> Machine<'a> {
         if self.kernel.repeat().is_some() {
             return Err("all segments must be before the repeat".into());
         }
-        if self.module.is_none() {
+        let Some(module) = self.module else {
             return self.define_kept(body);
-        }
+        };
         self.kernel.next_segment();
         self.in_segment = true;
         self.placed.clear();
@@ -939,6 +945,10 @@ impl<'a> Machine<'a> {
         self.segment_scope = None;
         self.in_segment = false;
         result?;
+        if let Err(error) = self.check.add_segment(module, &self.kernel) {
+            self.refused = Some(error.clone());
+            return Err(error);
+        }
         if let Some(word) = until {
             if self.exchanges > exchanges {
                 return Err("a segment with until cannot have an exchange".into());
