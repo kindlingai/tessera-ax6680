@@ -328,7 +328,8 @@ pub(super) struct Machine<'a> {
     /// The next segment continues the last one, if it is not in a `when` of its kernel. The last
     /// one has only an exchange and loads of kept tensors.
     pub continues: bool,
-    /// The segment continues one with an exchange, so its own first exchange has no more effect.
+    /// The segment continues one with an exchange and can also have its own. Each core does both,
+    /// because another core can have its own exchange in a later segment.
     first_exchange: bool,
     pub channels: Channels,
 }
@@ -1051,9 +1052,6 @@ impl<'a> Machine<'a> {
         let first = std::mem::take(&mut self.first_exchange);
         if !self.stored.is_empty() || self.exchanged.is_some() && !first {
             return Err("an exchange must be before the stores of its segment".into());
-        }
-        if first {
-            return Ok(());
         }
         self.exchanges += 1;
         let done = exchange(&mut self.kernel, module, self.core, cores, self.exchanges)?;

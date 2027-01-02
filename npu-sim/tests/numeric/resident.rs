@@ -295,6 +295,22 @@ fn each_choice_of_commands_gives_the_data_of_the_commands_in_turn() {
     check_choices([&large; 4]);
 }
 
+#[test]
+fn one_core_can_have_a_segment_before_the_first_exchange() {
+    let body = SUBTRACT.find("segment {").expect("a segment");
+    let texts = [0, 1, 2, 3].map(|core| {
+        // The core replaces rows that core 0 stores after the exchange.
+        let first = format!(
+            "if core == {core} {{\n segment {{\n  a = load w[..32, :]\n  y[..32, :] = store a\n }}\n}}\n\
+             segment {{\n exchange\n}}\n"
+        );
+        [&SUBTRACT[..body], &first, &SUBTRACT[body..]].concat()
+    });
+    let [a, b, c, d] = texts.each_ref().map(String::as_str);
+    check_choices([a, b, c, d]);
+    check_choices([a, SUBTRACT, d, SUBTRACT]);
+}
+
 fn check_choices(texts: [&str; 4]) {
     const VALUES: usize = 128 * 8;
     let count = texts.len();
