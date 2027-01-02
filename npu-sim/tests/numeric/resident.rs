@@ -294,6 +294,30 @@ segment {
 }
 ";
 
+/// The same function, in a segment that runs for each half.
+const HALVES: &str = "kernel halves
+program_bytes 8192
+input x fp32[128, 16]
+fixed input w fp32[128, 16]
+output y fp32[128, 16]
+const words = sdma.words(0, 32, 0, 0, 0, 0, 0, 0, 4096, 64, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0)
+let steps = s32[3, 8] of words
+segment {
+    keep buffer pass s32[8]
+    pass[:] = load steps[0, :]
+}
+segment until pass[2] {
+    let next = s32[8] at steps + pass[1]
+    a = load fp32[64, 16] at x + pass[0]
+    b = load fp32[64, 16] at w + pass[0]
+    buffer c fp32[64, 16]
+    c[:] = teng.sub(b, a)
+    let to = fp32[64, 16] at y + pass[0]
+    to[:] = store c on sdma[0]
+    pass[:] = load next on sdma[1]
+}
+";
+
 #[test]
 fn each_choice_of_commands_gives_the_data_of_the_commands_in_turn() {
     let one_core = SUBTRACT.replace("n_cores = 4", "n_cores = 1");
@@ -302,6 +326,7 @@ fn each_choice_of_commands_gives_the_data_of_the_commands_in_turn() {
     // One core has no exchange between the commands.
     let after = gap(&one_core, 256);
     check_choices([&one_core, &one_core, &after, &after], true);
+    check_choices([HALVES, &one_core, HALVES, SUBTRACT], true);
     // The microcode of all commands does not fit in OCM, so each command copies its own.
     let large = SUBTRACT.replace("parts = 1", "parts = 32");
     let after_large = gap(&large, 256);
@@ -373,7 +398,9 @@ fn check_choices(texts: [&str; 4], far: bool) {
         // Each pass runs one choice of the commands, with its own weights. Each command uses the
         // output of the last one.
         let weight = |choice: usize, kernel: usize, i: usize| (i % 7 + 10 * kernel + choice) as f32;
-        let passes = 1usize << count;
+        // The second turn starts after a pass with all commands.
+        let choices = 1usize << count;
+        let passes = 2 * choices;
         let next = commands.next.expect("the address of the next command");
         let record = 4 * u64::from(commands.words);
         let records: Vec<u64> = (0..passes).map(|_| simulator.alloc(record)).collect();
@@ -381,15 +408,16 @@ fn check_choices(texts: [&str; 4], far: bool) {
         simulator.write(x, &bytes(&vec![0.0; VALUES]));
         let mut want = vec![0.0f32; VALUES];
         let mut first = Vec::new();
-        for choice in 0..passes {
+        for pass in 0..passes {
+            let choice = pass % choices;
             let mut words = vec![0u32; commands.words as usize];
-            (words[0], words[1]) = (1, u32::from(choice + 1 < passes));
+            (words[0], words[1]) = (1, u32::from(pass + 1 < passes));
             let mut set_address = |at: u32, address: u64| {
                 let row = address / ADDRESS_UNIT;
                 words[at as usize] = row as u32;
                 words[at as usize + 1] = (row >> 32) as u32;
             };
-            set_address(next, records[(choice + 1) % passes]);
+            set_address(next, records[(pass + 1) % passes]);
             let mut selected: Vec<u32> = Vec::new();
             for (kernel, command) in commands.commands.iter().enumerate() {
                 if choice >> kernel & 1 == 0 {
@@ -413,8 +441,8 @@ fn check_choices(texts: [&str; 4], far: bool) {
                 words[word as usize] = 1;
             }
             let words: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            simulator.write(records[choice], &words);
-            first = match choice {
+            simulator.write(records[pass], &words);
+            first = match pass {
                 0 => words,
                 _ => first,
             };

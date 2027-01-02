@@ -964,8 +964,10 @@ struct ProgramCode<'a> {
     first: Vec<Inst>,
     /// Runs before the first streams start.
     before_streams: Option<Inst>,
-    /// Each segment has OCM of its own for its microcode, so the core copies it only once.
+    /// The core copies the microcode of all segments before the first one. Each has its own OCM.
     stays: bool,
+    /// Each segment has its own OCM, so a pass of the loop can use the copies of the last pass.
+    kept: bool,
     /// The copy of the microcode of a segment starts only after the segment before it.
     late: bool,
     /// The segment that can come after each one without a jump over a command.
@@ -1061,6 +1063,10 @@ const AHEAD_GPR: u8 = 8;
 /// the next one, which is 0 if these loads are for the next command.
 const FAR_GPR: u8 = 9;
 const OTHER_GPR: u8 = 10;
+/// 0 if all microcode is in OCM. Only for programs with `kept`.
+const COPY_GPR: u8 = 11;
+/// Not 0 if this pass did not copy the microcode of all segments.
+const MISSED_GPR: u8 = 12;
 /// The base of the shared sync registers, in a kernel with channels.
 const SHARED_GPR: u8 = 7;
 /// The value of this register is always 0, so a jump goes only to its offset.
@@ -1074,6 +1080,11 @@ fn repeat(code: &ProgramCode, repeat: Repeat) -> Vec<Statement> {
     let mut statements = code.set_counts(code.segments.len(), 0);
     statements.extend(code.clear_far());
     if code.vnpu == COMPUTE {
+        if code.kept {
+            let copy = Inst::add(AddType::SetGprAndImm, COPY_GPR, MISSED_GPR, 0);
+            let clear = Inst::add(AddType::SetImm, MISSED_GPR, 0, 0);
+            statements.extend([copy.into(), clear.into()]);
+        }
         statements.push(Inst::add(AddType::AddImm, LEFT_GPR, 0, -1).into());
         statements.push(Inst::ldm_dispatcher(RUN_GPR, 0, 0, repeat.run / 4).into());
     }
@@ -1124,7 +1135,36 @@ impl ProgramCode<'_> {
         }
         let mut statements = vec![Inst::wait_idle(WAIT_IDMA).into(), Inst::barrier().into()];
         statements.extend(self.copy_segment(segment));
+        self.unless_kept(statements, format!("late{segment}"))
+    }
+
+    /// Statements that do not run if all microcode is in OCM.
+    fn unless_kept(&self, copies: Vec<Statement>, label: String) -> Vec<Statement> {
+        if !self.kept || copies.is_empty() {
+            return copies;
+        }
+        let mut statements = vec![branch(COPY_GPR, label.clone())];
+        statements.extend(copies);
+        statements.push(with_label(Inst::nop(), label));
         statements
+    }
+
+    /// Copy the microcode of the next segment during this one.
+    fn copy_early(&self, segment: usize) -> Vec<Statement> {
+        match self.next[segment] {
+            // The first segment is in OCM from the start of the program.
+            Some(0) if self.kept => Vec::new(),
+            Some(next) if self.early[segment] && self.ahead_in(segment).is_none() => {
+                self.unless_kept(self.copy_segment(next), format!("early{segment}"))
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The program did not copy the microcode of some segments in this pass.
+    fn miss(&self) -> Option<Statement> {
+        let miss = self.kept && self.vnpu == COMPUTE;
+        miss.then(|| Inst::add(AddType::SetGprAndImm, MISSED_GPR, COPY_GPR, 0).into())
     }
 
     /// Whether the segments that can come before this one have copied its microcode.
@@ -1175,8 +1215,8 @@ impl ProgramCode<'_> {
         let next = match segment < self.segments.len() {
             true => segment,
             false => match self.repeat {
-                Some(_) => 0,
-                None => return statements,
+                Some(_) if !self.kept => 0,
+                _ => return statements,
             },
         };
         if !(ran && self.is_copied(next)) {
@@ -1200,6 +1240,7 @@ impl ProgramCode<'_> {
             let label = format!("skip{index}");
             statements.push(with_label(Inst::wait_idle(WAIT_UNITS), label));
             statements.extend(self.set_counts(when.segments.start, when.segments.end));
+            statements.extend(self.miss());
             if at + 1 < ends.len() {
                 statements.push(branch(ZERO_GPR, skipped.clone()));
             }
@@ -1365,8 +1406,11 @@ fn program(code: &ProgramCode) -> Program {
     let mut statements: Vec<Statement> = vec![Inst::wait_idle(WAIT_IDMA).into()];
     statements.extend(code.first.iter().map(|&inst| Statement::from(inst)));
     if let (COMPUTE, Some(repeat)) = (code.vnpu, code.repeat) {
-        let set = Inst::add(AddType::SetImm, LEFT_GPR, 0, repeat.times as i32);
-        statements.push(set.into());
+        let set = |gpr, value| Statement::from(Inst::add(AddType::SetImm, gpr, 0, value));
+        statements.push(set(LEFT_GPR, repeat.times as i32));
+        if code.kept {
+            statements.extend([set(COPY_GPR, 1), set(MISSED_GPR, 0)]);
+        }
     }
     statements.extend(code.clear_far());
     statements.push(Inst::barrier().into());
@@ -1406,13 +1450,16 @@ fn program(code: &ProgramCode) -> Program {
             statements[segment_start].label = Some(format!("loaded{number}"));
         }
         statements.extend(before_streams.take().map(Statement::from));
-        if let (None, Some(next)) = (code.ahead_in(number), code.next[number]) {
-            if !code.stays && code.early[number] {
-                statements.extend(code.copy_segment(next));
-            }
+        // A jump over a copy takes time, so it is after the streams if they start only one time.
+        let copy_last = code.kept && !code.until.contains_key(&number);
+        if !copy_last {
+            statements.extend(code.copy_early(number));
         }
         let streams_start = statements.len();
         statements.extend(code.run_streams(number));
+        if copy_last {
+            statements.extend(code.copy_early(number));
+        }
         // The next segment can use the tensors of both programs.
         statements.extend([Inst::wait_idle(WAIT_UNITS).into(), Inst::barrier().into()]);
         if number == 0 && code.repeat.is_some() {
@@ -1740,13 +1787,18 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
     }
     let late = kernel.late_copy();
     let copies_again = kernel.repeat().is_some() && !(late && segments.len() == 1);
-    let stays = copies_again && place_all(&mut segments, code_range.clone());
-    let mut early = vec![false; segments.len()];
-    if !stays && late {
-        place_at_start(&mut segments, code_range)?;
-    } else if !stays {
-        early = place_in_turn(&mut segments, code_range, &next)?;
-    }
+    let all_fit = copies_again && place_all(&mut segments, code_range.clone());
+    let early = match (all_fit, late) {
+        (true, _) => vec![!late; segments.len()],
+        (false, false) => place_in_turn(&mut segments, code_range, &next)?,
+        (false, true) => {
+            place_at_start(&mut segments, code_range)?;
+            vec![false; segments.len()]
+        }
+    };
+    let stays = all_fit && late;
+    // Only one of a segment and the same segment with loads runs in a pass.
+    let kept = all_fit && !late && ahead.is_empty();
     // A shared register keeps its value from the last kernel.
     let clear = |register| {
         Inst::sync(
@@ -1774,6 +1826,7 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             first,
             before_streams: None,
             stays,
+            kept,
             late,
             next: &next,
             early: &early,
@@ -1791,6 +1844,7 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
             first: Vec::new(),
             before_streams: Some(traffic),
             stays,
+            kept,
             late,
             next: &next,
             early: &early,
