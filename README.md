@@ -121,6 +121,10 @@ resident {
 
 `npu-tinyc commands` lists the words and the tensors of each command.
 
+A core copies the microcode of the next segment while a segment runs, and a command loads its
+addresses in the first segment of its kernel. `-D early_copy=0` and `-D command_merge=0` turn these
+off, to find the cause of a problem on a chip.
+
 **A kernel can be one file.** `npu-tinyc flatten` puts a kernel, the files that it includes and the values of its parameters in one `.mxk` file. The first line has the values, such as `kernel swiglu (rows = 64, width = 2048)`.
 
 ## Example Kernels

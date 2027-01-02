@@ -1,5 +1,6 @@
 //! A kernel in the numeric simulator, with memory for each of its tensors.
-use npu_sim::exec::{Chip, Kernel, Memory, ADDRESS_UNIT};
+use npu_client::protocol::Range;
+use npu_sim::exec::{Chip, Dram, Kernel, Memory, ADDRESS_UNIT};
 use npu_sim::timing::Branches;
 use npu_tinyc::asm::{write_axmodel, Module};
 
@@ -40,7 +41,7 @@ impl Simulator {
     }
 
     /// The address and the size of a tensor.
-    fn tensor(&self, name: &str) -> (u64, usize) {
+    pub fn tensor(&self, name: &str) -> (u64, usize) {
         let mut regions = self.kernel.inputs().iter().chain(self.kernel.outputs());
         let index = regions.position(|region| region.name == name);
         let index = index.expect(name);
@@ -73,11 +74,48 @@ impl Simulator {
             .collect()
     }
 
+    /// Run the kernel with a host that can work before each load of the start of `command`.
+    pub fn run_with_host(&mut self, work: &mut dyn FnMut(&mut Memory)) -> Branches {
+        let command = self.tensor("command").0;
+        let mut dram = Hosted {
+            memory: &mut self.memory,
+            command,
+            work,
+        };
+        Chip::default()
+            .run(&self.kernel, &self.arguments, &mut dram)
+            .expect("a run")
+    }
+
     /// Run the kernel. Gives the branches that it took.
     pub fn run(&mut self) -> Branches {
         Chip::default()
             .run(&self.kernel, &self.arguments, &mut self.memory)
             .expect("a run")
+    }
+}
+
+/// Memory that the host and a kernel use together.
+struct Hosted<'a> {
+    memory: &'a mut Memory,
+    command: u64,
+    work: &'a mut dyn FnMut(&mut Memory),
+}
+
+impl Dram for Hosted<'_> {
+    fn check(&mut self, address: u64, bytes: u64) -> Result<(), String> {
+        self.memory.check(address, bytes)
+    }
+
+    fn read(&mut self, ranges: Vec<Range>) -> Result<Vec<u8>, String> {
+        if ranges.first().is_some_and(|r| r.address == self.command) {
+            (self.work)(self.memory);
+        }
+        self.memory.read_all(&ranges)
+    }
+
+    fn write(&mut self, ranges: Vec<Range>, data: Vec<u8>) -> Result<(), String> {
+        self.memory.write_all(&ranges, &data)
     }
 }
 

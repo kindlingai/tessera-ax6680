@@ -1,0 +1,7 @@
+# Each core gets the next command before the host starts it. Only loads that run before the start
+# use it, because the host can also end the kernel at a stop.
+segment {
+    last = load done[core, :]
+    let address = s32[command_words] at last[command_next..+2]
+    words[:] = load address
+}

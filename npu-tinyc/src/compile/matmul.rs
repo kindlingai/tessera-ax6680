@@ -840,6 +840,7 @@ impl MatMul {
                 },
                 to: output.address(),
                 offset: Some(output.offset.id),
+                after: None,
                 target: View::rows(start, tile_bytes, row, batch),
             };
             kernel.push(pick(&SDMA_UNITS, tile as u32), store);
