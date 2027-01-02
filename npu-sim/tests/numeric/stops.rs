@@ -50,12 +50,13 @@ fn set_address(record: &mut [u32], at: u32, address: u64) {
 }
 
 /// Each pass has the parts of the block for which its bit is 1. `y = w - x` for each kernel, and
-/// `x` is the output of the kernel before it. The host gives a new `x`, and it gives the `w` of
-/// the next kernels only at the stop before them.
-fn plan(commands: &Commands, passes: &[usize], simulator: &mut Simulator) -> Plan {
+/// `x` is the output of the kernel before it. The host gives a new `x` at each stop. It gives the
+/// `w` of the next kernels only at the stop before them, or all of them before the launch if they
+/// are `fixed`.
+fn plan(commands: &Commands, passes: &[usize], simulator: &mut Simulator, fixed: bool) -> Plan {
     let next = commands.next.expect("the address of the next command");
     let count = commands.words as usize;
-    let fixed = |kernel: usize, pass: usize| -> Vec<f32> {
+    let weights = |kernel: usize, pass: usize| -> Vec<f32> {
         (0..VALUES)
             .map(|i| (i % 7 + 10 * kernel + pass) as f32)
             .collect()
@@ -92,12 +93,12 @@ fn plan(commands: &Commands, passes: &[usize], simulator: &mut Simulator) -> Pla
                 continue;
             }
             let [y, w] = [(); 2].map(|()| simulator.alloc(4 * VALUES as u64));
-            let weights = fixed(part, pass);
+            let weights = weights(part, pass);
             for (value, weight) in value.iter_mut().zip(&weights) {
                 *value = weight - *value;
             }
-            let writes = &mut stops.last_mut().expect("a stop").writes;
-            writes.push((w, fp32(&weights)));
+            let at = if fixed { 0 } else { stops.len() - 1 };
+            stops[at].writes.push((w, fp32(&weights)));
             outputs.push((y, stops.len() - 1));
             let table = simulator.alloc(8 * u64::from(command.rows));
             let rows = [x, w, y, 0].map(|address| address / ADDRESS_UNIT);
@@ -194,7 +195,8 @@ fn check_choices(parts: &[Part], settings: &[&str]) {
     // The pass with all parts is between passes that skip some of them.
     let choices = 1 << parts.len();
     let passes: Vec<usize> = (0..choices).map(|i| i * 37 % choices).collect();
-    let plan = plan(&commands, &passes, &mut simulator);
+    let fixed = settings.iter().any(|s| s.starts_with("stop_ahead"));
+    let plan = plan(&commands, &passes, &mut simulator, fixed);
     simulator.set("command", &words(&plan.first));
     let count = commands.words as usize;
     for cancel in [Some(1), Some(plan.stops.len() - 1), None] {
@@ -207,16 +209,21 @@ fn the_host_works_at_each_choice_of_stops() {
     let one_core = SUBTRACT.replace("n_cores = 4", "n_cores = 1");
     // The microcode of all commands does not fit in OCM.
     let large = SUBTRACT.replace("parts = 1", "parts = 32");
-    let settings: [&[&str]; 5] = [
+    let settings: [&[&str]; 8] = [
         &[],
         &["early_copy=0", "command_merge=0"],
         &["command_ahead=65536"],
         &["command_ahead=65536", "command_far=65536"],
         &["command_group=1"],
+        &["stop_ahead=65536"],
+        &["stop_ahead=512", "command_group=1"],
+        &["stop_ahead=65536", "command_ahead=65536", "command_far=512"],
     ];
     for texts in [
         [SUBTRACT, SUBTRACT, &one_core, HALVES],
         [&one_core, &large, &large, &large],
+        // Without an exchange, only the word `fixed` shows which loads can run early.
+        [&one_core, &one_core, &one_core, &one_core],
     ] {
         let kernels = texts.map(|text| Source::parse(text).expect("a source"));
         let [a, b, c, d] = kernels.each_ref().map(|k| Part::Run(k, &[]));
@@ -225,6 +232,28 @@ fn the_host_works_at_each_choice_of_stops() {
             check_choices(&[b, c, d, Part::Stop, a], settings);
         }
     }
+}
+
+/// The two commands after a stop have their weights before the host starts them.
+#[test]
+fn weights_load_before_the_start() {
+    let kernel = Source::parse(SUBTRACT).expect("a source");
+    let run = Part::Run(&kernel, &[]);
+    let block = Source::resident_parts("k", &[run, Part::Stop, run, run]).expect("a source");
+    let definitions = ["command_chain=1", "stop_ahead=65536"];
+    let commands = block.commands(&definitions).expect("commands");
+    let module = block.module(&definitions).expect("a module");
+    let file = write_axmodel(&module).expect("a file");
+    let mut simulator = Simulator::new(&module);
+    let mut plan = plan(&commands, &[0b1111], &mut simulator, true);
+    // The writes before the launch are `x`, and then `w` of each command.
+    let weights = plan.stops[0].writes.iter().skip(2);
+    let other: Data = weights.map(|(w, data)| (*w, vec![0; data.len()])).collect();
+    assert_eq!(other.len(), 2);
+    plan.stops[1].writes.extend(other);
+    simulator.set("command", &words(&plan.first));
+    let count = commands.words as usize;
+    check(&plan, count, &mut simulator, &file, None);
 }
 
 /// The commands after a stop run in the same pass.
@@ -241,7 +270,7 @@ fn a_stop_takes_less_time_than_a_pass() {
     let last = 1 << (parts.len() - 1);
     let [stop, pass] = [vec![0b11 | last], vec![0b01, last]].map(|passes: Vec<usize>| {
         let mut simulator = Simulator::new(&module);
-        let plan = plan(&commands, &passes, &mut simulator);
+        let plan = plan(&commands, &passes, &mut simulator, false);
         let all = plan.records.iter().chain(&plan.stops[0].writes);
         all.for_each(|(address, data)| simulator.write(*address, data));
         simulator.set("command", &words(&plan.first));
@@ -263,6 +292,11 @@ fn a_stop_takes_less_time_than_a_pass() {
 
 #[test]
 fn incorrect_stops_give_the_reason() {
+    let kernel = Source::parse(SUBTRACT).expect("a source");
+    let run = Part::Run(&kernel, &[]);
+    let source = Source::resident_parts("k", &[run, Part::Stop, run]).expect("a source");
+    let found = source.module(&["stop_ahead=64"]).map(|_| ());
+    assert!(found.expect_err("no chain").contains("stop_ahead needs"));
     let block = |lines: &str| format!("kernel k\nresident {{\n{lines}\n}}");
     let run = |name: &str| format!("run {name} = \"one\"\n");
     let [a, b] = ["a", "b"].map(run);
