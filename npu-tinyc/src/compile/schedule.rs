@@ -476,7 +476,8 @@ fn arrange_core(stream: &mut Stream, job: &ArrangeJob) -> Result<(), String> {
         Arrange::Transpose(element) => {
             let swaps: &[u32] = match element {
                 ElementType::FP32 => &[0x1b1, 0x1a0],
-                ElementType::FP8_E4M3 => &[0x1c7, 0x1b3, 0x1a1, 0x190],
+                // Both exchange units of 2 bytes.
+                ElementType::FP8_E4M3 | ElementType::BF16 => &[0x1c7, 0x1b3, 0x1a1, 0x190],
                 other => return Err(format!("a transpose of {other:?} is not known")),
             };
             for index in 0..dau::SWAPS {
