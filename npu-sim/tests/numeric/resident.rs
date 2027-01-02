@@ -273,16 +273,16 @@ param n_cores = 4 in [1, 4]
 param parts = 1 in [1, 32]
 cores n_cores
 program_bytes 8192
-input x fp32[128, 8]
-fixed input w fp32[128, 8]
-output y fp32[128, 8]
+input x fp32[128, 16]
+fixed input w fp32[128, 16]
+output y fp32[128, 16]
 segment {
     let rows = 128 / cores / parts
     for part in 0..parts {
         let own = (core * parts + part) * rows..+rows
         a = load x[own, :]
         b = load w[own, :]
-        buffer c fp32[rows, 8]
+        buffer c fp32[rows, 16]
         c[:] = teng.sub(b, a)
         y[own, :] = store c
     }
@@ -317,7 +317,7 @@ fn one_core_can_have_a_segment_before_the_first_exchange() {
 }
 
 fn check_choices(texts: [&str; 4]) {
-    const VALUES: usize = 128 * 8;
+    const VALUES: usize = 128 * 16;
     let count = texts.len();
     let bytes =
         |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };

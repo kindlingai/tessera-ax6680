@@ -318,6 +318,7 @@ impl Machine<'_> {
             // With loads of the next command, its table must not use the OCM of this one.
             let mut tables = Vec::new();
             if most_ahead > 0 {
+                self.kernel.divide_small();
                 for command in &commands.commands {
                     tables.push(self.allocate(S32, &[command.rows, 2], true)?);
                 }

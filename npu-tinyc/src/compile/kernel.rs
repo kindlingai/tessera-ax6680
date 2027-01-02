@@ -467,6 +467,8 @@ pub struct Kernel {
     stored: bool,
     late_copy: bool,
     tensors: usize,
+    /// Bytes of the last part of OCM that one segment can use for small tensors.
+    small_most: u32,
     small_used: u32,
     main_used: u32,
     kept: Kept,
@@ -504,6 +506,7 @@ impl Default for Kernel {
             stored: false,
             late_copy: false,
             tensors: 0,
+            small_most: OCM_END - SMALL_START,
             small_used: 0,
             main_used: 0,
             kept: Kept::default(),
@@ -665,6 +668,12 @@ impl Kernel {
         self.reversed = reversed;
     }
 
+    /// Let each segment use only one half of the part for small tensors. Then two segments that
+    /// start at different ends have different places for these tensors too.
+    pub fn divide_small(&mut self) {
+        self.small_most = (OCM_END - SMALL_START) / 2;
+    }
+
     /// The main part of OCM without the tensors that are kept.
     fn main(&self) -> Range<u32> {
         self.start + self.kept.low..SMALL_START - self.kept.high
@@ -716,7 +725,7 @@ impl Kernel {
     pub fn tensor(&mut self, bytes: u32) -> Result<Tensor, String> {
         let bytes = bytes.next_multiple_of(BEAT_BYTES);
         let id = self.tensor_id();
-        if SMALL_START + self.small_used + bytes <= OCM_END {
+        if self.small_used + bytes <= self.small_most {
             let address = self.next_address(SMALL_START..OCM_END, self.small_used, bytes);
             self.small_used += bytes;
             return Ok(Tensor { id, address });
