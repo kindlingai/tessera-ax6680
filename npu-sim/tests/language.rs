@@ -408,6 +408,28 @@ fn program_bytes_divides_the_ocm_between_microcode_and_tensors() {
 }
 
 #[test]
+fn a_kernel_that_is_too_large_stops_early() {
+    let error = |passes: u32, adds: u32| {
+        // The kernel never gets to the statement with an error.
+        let source = format!(
+            "kernel k\ninput x bf16[64]\noutput y bf16[64]\n\
+             segment {{\n keep buffer a bf16[64]\n a[:] = load x\n}}\n\
+             for p in 0..{passes} {{\n segment {{\n  buffer b bf16[2, 64]\n  \
+             b[0, :] = teng.add(a, a) on teng[0]\n  for i in 1..{adds} {{\n   \
+             b[i % 2, :] = teng.add(b[1 - i % 2, :], a) on teng[0]\n  }}\n }}\n}}\n\
+             segment {{\n c = load nothing\n}}"
+        );
+        let source = Source::parse(&source).expect("a source");
+        source.module(&[]).expect_err("a kernel that is too large")
+    };
+    assert_eq!(error(1 << 12, 16), "sync register overflow");
+    let large = error(1, 1 << 13);
+    assert!(large.contains("program_bytes sets the size"), "{large}");
+    let fits = error((1 << 12) - 1, 16);
+    assert!(fits.contains("nothing"), "{fits}");
+}
+
+#[test]
 fn a_resident_block_has_the_most_program_bytes_of_its_commands() {
     let start = |own: &str, first: &str, tensor: u32| {
         let command = |bytes: &str| {

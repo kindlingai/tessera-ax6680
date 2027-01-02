@@ -77,6 +77,8 @@ struct Scheduler {
     units: BTreeMap<u8, Unit>,
     uses: BTreeMap<TensorId, Uses>,
     dram_bytes: u32,
+    /// The jobs are one segment alone, which can read tensors of earlier segments.
+    alone: bool,
 }
 
 /// Each unit counts its completed OCM writes in its own sync register.
@@ -88,6 +90,10 @@ fn sync_reg(eu: u8) -> Result<u16, String> {
         11..=14 => Ok(u16::from(eu) + 6),
         _ => Err(format!("unit {eu} has no sync register")),
     }
+}
+
+fn next_count(count: u16) -> Result<u16, String> {
+    Ok(count.checked_add(1).ok_or("sync register overflow")?)
 }
 
 fn new_streams() -> [Stream; SLOTS] {
@@ -119,12 +125,18 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Make a stream wait for all writes to a tensor.
-    fn await_tensor(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<(), String> {
+    /// The writes that complete a tensor, by unit.
+    fn writers(&mut self, tensor: TensorId) -> Result<BTreeMap<u8, u16>, String> {
         let writers = self.uses.entry(tensor).or_default().writers.clone();
-        if writers.is_empty() {
+        if writers.is_empty() && !self.alone {
             return Err(format!("{tensor:?} is read before a job writes it"));
         }
+        Ok(writers)
+    }
+
+    /// Make a stream wait for all writes to a tensor.
+    fn await_tensor(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<(), String> {
+        let writers = self.writers(tensor)?;
         self.wait_for_all(eu, slot, writers)
     }
 
@@ -161,10 +173,7 @@ impl Scheduler {
 
     fn post(&mut self, eu: EuId, slot: usize) -> Result<u16, String> {
         let unit = self.unit(eu);
-        let count = unit
-            .writes_done
-            .checked_add(1)
-            .ok_or("sync register overflow")?;
+        let count = next_count(unit.writes_done)?;
         unit.writes_done = count;
         unit.streams[slot].post(sync_reg(eu as u8)?, count);
         Ok(count)
@@ -249,11 +258,7 @@ impl Scheduler {
         let mut waits = Vec::new();
         let start = rows.base.start.map(|(tensor, _)| tensor);
         for tensor in [rows.offset, start, after].into_iter().flatten() {
-            let writers = &self.uses.entry(tensor).or_default().writers;
-            if writers.is_empty() {
-                return Err(format!("{tensor:?} is read before a job writes it"));
-            }
-            for (&unit, &count) in writers {
+            for (unit, count) in self.writers(tensor)? {
                 waits.push((sync_reg(unit)?, count));
             }
         }
@@ -825,9 +830,16 @@ fn code_bytes(code: &Code) -> u32 {
     (lines * LINE_BYTES) as u32
 }
 
-/// Give the segments the same two addresses: one for the IO microcode, and one for the compute
-/// microcode. The second one is higher than `PROGRAMS_START` if a segment has more IO microcode.
-fn place_in_turn(segments: &mut [Segment], range: Range<u32>) -> Result<(), String> {
+/// The OCM for the microcode of a kernel.
+fn code_range(module: &Module, kernel: &Kernel) -> Range<u32> {
+    let pointers = pointer_names(module).len() as u32;
+    let pointers_end = (pointers * POINTER_BYTES).next_multiple_of(LINE_BYTES as u32);
+    IO_CODE_START.max(pointers_end)..kernel.start()
+}
+
+/// The address of the compute microcode, if each segment fits alone. It is higher than
+/// `PROGRAMS_START` if a segment has more IO microcode.
+fn compute_start(segments: &[Segment], range: &Range<u32>) -> Result<u32, String> {
     let most = |codes: fn(&Segment) -> &Vec<Code>| {
         let sizes = segments.iter().flat_map(codes).map(code_bytes);
         sizes.fold(0, u32::max)
@@ -840,6 +852,13 @@ fn place_in_turn(segments: &mut [Segment], range: Range<u32>) -> Result<(), Stri
              microcode, but they have the OCM range {range:#x?}. program_bytes sets the size"
         ));
     }
+    Ok(compute_start)
+}
+
+/// Give the segments the same two addresses: one for the IO microcode, and one for the compute
+/// microcode.
+fn place_in_turn(segments: &mut [Segment], range: Range<u32>) -> Result<(), String> {
+    let compute_start = compute_start(segments, &range)?;
     for segment in segments {
         for code in &mut segment.io {
             code.ocm = vec![range.start];
@@ -1195,13 +1214,48 @@ impl Scheduler {
     }
 }
 
+/// Finds a kernel that `schedule` must refuse before it has all its segments.
+#[derive(Default)]
+pub struct EarlyCheck {
+    /// The least number of writes that each unit must count.
+    writes: BTreeMap<u8, u16>,
+    /// The most jobs of a segment until now.
+    most_jobs: usize,
+}
+
+impl EarlyCheck {
+    /// Check the last segment of the kernel, which has all its jobs.
+    pub fn add_segment(&mut self, module: &Module, kernel: &Kernel) -> Result<(), String> {
+        let jobs = kernel.segments().last().ok_or("no segment")?;
+        for (eu, job) in jobs {
+            if !matches!(job, Job::Store { .. } | Job::Scatter { .. }) {
+                let count = self.writes.entry(*eu as u8).or_default();
+                *count = next_count(*count)?;
+            }
+        }
+        // A segment with fewer jobs usually has less microcode, and `schedule` checks it.
+        if jobs.len() <= self.most_jobs {
+            return Ok(());
+        }
+        self.most_jobs = jobs.len();
+        let mut scheduler = Scheduler {
+            alone: true,
+            ..Scheduler::default()
+        };
+        for (eu, job) in jobs {
+            scheduler.job(*eu, job)?;
+        }
+        let segment = scheduler.end_segment(0, false)?;
+        compute_start(&[segment], &code_range(module, kernel))?;
+        Ok(())
+    }
+}
+
 /// Schedule the jobs of a kernel on one core.
 pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
     /// The runtime sets this dispatcher register to the base of the shared sync registers.
     const SHARED_SYNC_GPR: u8 = 3;
-    let pointers = pointer_names(module).len() as u32;
-    let pointers_end = (pointers * POINTER_BYTES).next_multiple_of(LINE_BYTES as u32);
-    let code_range = IO_CODE_START.max(pointers_end)..kernel.start();
+    let code_range = code_range(module, kernel);
     let mut scheduler = Scheduler::default();
     let mut segments = Vec::new();
     let mut counts = vec![Counts::new()];
