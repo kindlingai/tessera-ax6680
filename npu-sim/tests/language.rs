@@ -1,5 +1,5 @@
 //! Kernels in the kernel language.
-use npu_sim::timing::{simulate, Costs};
+use npu_sim::timing::{simulate, Costs, Programs};
 use npu_tinyc::asm::{print, write_axmodel, Module};
 use npu_tinyc::axmodel::{core_programs, find_core_streams};
 use npu_tinyc::compile::{flatten, FloatType, Format, MatMul, Source};
@@ -13,7 +13,10 @@ const SIZES: [&str; 4] = ["n_cores=4", "batch=64", "inputs=2048", "outputs=4096"
 
 fn time(module: &Module) -> f64 {
     let axmodel = write_axmodel(module).expect("a kernel");
-    simulate(&axmodel, &Costs::MAIX2027).expect("a time").total
+    let report = simulate(&axmodel, &Costs::MAIX2027).expect("a time");
+    let programs = Programs::new(module).expect("programs");
+    assert_eq!(programs.simulate(&Costs::MAIX2027).as_ref(), Ok(&report));
+    report.total
 }
 
 fn matmul_nvfp4() -> Source {
