@@ -269,7 +269,7 @@ fn the_kernel_starts_the_next_command() {
 
 /// `y = w - x`. Each part has jobs of its own. No kernel writes `w`, so its load can run during
 /// the command before. `gap` moves the tensors to OCM that a command without it does not use.
-const SUBTRACT: &str = "kernel subtract
+pub(crate) const SUBTRACT: &str = "kernel subtract
 param n_cores = 4 in [1, 4]
 param parts = 1 in [1, 32]
 param gap = 0 in 0..=131072
@@ -312,7 +312,7 @@ fn a_run_line_names_the_fixed_inputs() {
 }
 
 /// The same function, in a segment that runs for each half.
-const HALVES: &str = "kernel halves
+pub(crate) const HALVES: &str = "kernel halves
 program_bytes 8192
 input x fp32[128, 16]
 fixed input w fp32[128, 16]
