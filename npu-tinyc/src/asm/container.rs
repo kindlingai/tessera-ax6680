@@ -186,6 +186,20 @@ fn link_table(fbb: &mut FlatBufferBuilder, module: &Module, link: &LinkCode) -> 
     table(fbb, &[(0, Field::Ref(info.value())), (1, code)])
 }
 
+fn is_fixed(module: &Module, name: &str) -> bool {
+    module.fixed.iter().any(|f| f.name == name)
+}
+
+/// Number of buffers that the runtime gives to the kernel: the data of each argument, and its
+/// offset if the module does not have it.
+pub fn count_buffers(module: &Module) -> usize {
+    let mut buffers = 0;
+    for argument in module.inputs.iter().chain(&module.outputs) {
+        buffers += 1 + usize::from(!is_fixed(module, &offset_name(argument)));
+    }
+    buffers
+}
+
 fn neu(module: &Module, cores: &[CoreCode], link: Option<&LinkCode>) -> Vec<u8> {
     const OFFSET_BYTES: u64 = 4;
     const TARGET_MAIX2027: u8 = 4;
@@ -212,20 +226,18 @@ fn neu(module: &Module, cores: &[CoreCode], link: Option<&LinkCode>) -> Vec<u8> 
     }
     let constants = tables(fbb, &constants);
     let params = tables(fbb, &params);
-    let is_fixed = |name: &String| module.fixed.iter().any(|f| f.name == *name);
-
     let mut inputs = Vec::new();
     for argument in &module.inputs {
         inputs.push(tensor(fbb, &argument.name, argument.bytes()));
         let offset = offset_name(argument);
-        if !is_fixed(&offset) {
+        if !is_fixed(module, &offset) {
             inputs.push(tensor(fbb, &offset, OFFSET_BYTES));
         }
     }
     let mut outputs = Vec::new();
     for argument in &module.outputs {
         let offset = offset_name(argument);
-        if !is_fixed(&offset) {
+        if !is_fixed(module, &offset) {
             inputs.push(tensor(fbb, &offset, OFFSET_BYTES));
         }
         outputs.push(tensor(fbb, &argument.name, argument.bytes()));

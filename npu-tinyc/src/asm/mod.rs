@@ -16,13 +16,13 @@ use crate::isa::{EuId, Inst};
 use crate::unit::UnitKind;
 use std::ops::Range;
 
-pub use container::{pointer_names, CORE_SHARED_MEMORY, PARAMS};
+pub use container::{count_buffers, pointer_names, CORE_SHARED_MEMORY, PARAMS};
 pub use image::{read_image, CoreImage, Image, Region};
 pub use inst::{parse_inst, print_inst};
 pub use link::{parse_link, print_link, AddressHalf, Channel, ChipAddress, Link, LinkStatement};
 pub use read::{read_arguments, read_axmodel};
 pub use text::{parse, print};
-pub use write::write_axmodel;
+pub use write::{module_programs, write_axmodel, CodeCopy, ModuleProgram};
 
 /// Bytes in one line of an instruction FIFO.
 pub const LINE_BYTES: usize = 32;
@@ -113,6 +113,17 @@ pub enum Symbol {
     LinesM1(String),
     /// Distance to a label, in instructions. The instruction gives the direction.
     Offset(String),
+}
+
+impl Symbol {
+    /// Whether the value is about the code in a file, and not about its copy in OCM.
+    fn is_only_in_file(&self) -> bool {
+        use Symbol::{PackedCrc, PackedLenM1, RawCrc, RawLenM1, Source};
+        matches!(
+            self,
+            Source(_) | PackedLenM1(_) | RawLenM1(_) | PackedCrc(_) | RawCrc(_)
+        )
+    }
 }
 
 /// A code section or a stream, and which of the OCM addresses of its section.
