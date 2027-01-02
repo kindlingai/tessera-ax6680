@@ -297,7 +297,10 @@ fn incorrect_stops_give_the_reason() {
     let run = Part::Run(&kernel, &[]);
     let source = Source::resident_parts("k", &[run, Part::Stop, run]).expect("a source");
     let found = source.module(&["stop_ahead=64"]).map(|_| ());
-    assert!(found.expect_err("no chain").contains("stop_ahead needs"));
+    assert!(found
+        .expect_err("no chain")
+        .to_string()
+        .contains("stop_ahead needs"));
     let block = |lines: &str| format!("kernel k\nresident {{\n{lines}\n}}");
     let run = |name: &str| format!("run {name} = \"one\"\n");
     let [a, b] = ["a", "b"].map(run);
@@ -328,6 +331,6 @@ fn incorrect_stops_give_the_reason() {
         let source = Source::with_files(&text, &read);
         let found = source.and_then(|s| s.module(&[])).map(|_| ());
         let found = found.expect_err(&text);
-        assert!(found.contains(error), "{text}: {found}");
+        assert!(found.to_string().contains(error), "{text}: {found}");
     }
 }

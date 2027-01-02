@@ -1,12 +1,12 @@
 //! Kernels from the compiler, with the checksums of their correct output.
 use npu_tinyc::asm::{ElementType, Module};
-use npu_tinyc::compile::{CodeTable, FloatType, Format, Fused, MatMul, Source, Stage};
+use npu_tinyc::compile::{CodeTable, Error, FloatType, Format, Fused, MatMul, Source, Stage};
 use npu_tinyc::DEFAULT_S4_LUT_FP8_E4M3;
 
 /// A kernel, and CRC-32/MPEG-2 of each output in the order of the container.
 pub struct Case {
     pub name: &'static str,
-    pub kernel: fn() -> Result<Module, String>,
+    pub kernel: fn() -> Result<Module, Error>,
     pub outputs: &'static [u32],
 }
 
@@ -40,7 +40,7 @@ fn code_table() -> CodeTable {
 }
 
 /// Stages with their input and output. Weights and scales have the number of the stage.
-fn fused(stages: &[(MatMul, &str, &str)]) -> Result<Module, String> {
+fn fused(stages: &[(MatMul, &str, &str)]) -> Result<Module, Error> {
     let mut kernel = Fused {
         name: "fused".into(),
         stages: Vec::new(),
@@ -134,7 +134,7 @@ const FILES: [(&str, &str); 7] = files![
     "silu_gate_nvfp4.mxk"
 ];
 
-fn mxk(name: &str, definitions: &[&str]) -> Result<Module, String> {
+fn mxk(name: &str, definitions: &[&str]) -> Result<Module, Error> {
     let read = |name: &str| {
         let file = FILES.iter().find(|(file, _)| *file == name);
         let (_, text) = file.ok_or_else(|| format!("no file has the name {name}"))?;

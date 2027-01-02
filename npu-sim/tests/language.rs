@@ -2,7 +2,7 @@
 use npu_sim::timing::{simulate, Costs, Programs};
 use npu_tinyc::asm::{print, read_image, write_axmodel, Module};
 use npu_tinyc::axmodel::{core_programs, find_core_streams, find_dot_neu_span};
-use npu_tinyc::compile::{flatten, FloatType, Format, MatMul, Source};
+use npu_tinyc::compile::{flatten, Error, FloatType, Format, MatMul, Source};
 use npu_tinyc::isa::Decoded;
 use std::collections::HashSet;
 
@@ -140,7 +140,9 @@ fn incorrect_sources_give_the_line_and_the_reason() {
             .and_then(|s| s.module(&[]))
             .map(|_| ());
         let found = found.expect_err(segment);
-        assert!(found.contains(error), "{segment}: {found}");
+        assert!(found.to_string().contains(error), "{segment}: {found}");
+        let is_large = matches!(found, Error::TooLarge(_));
+        assert_eq!(is_large, error.contains("tensors need"), "{segment}");
     }
 }
 
@@ -163,7 +165,9 @@ fn cores_that_exchange_data_must_stop_together() {
     let source = Source::parse(&own_flag).expect("a source");
     let error = source.module(&["n_cores=4"]).map(|_| ()).expect_err("own");
     assert!(
-        error.contains("all cores must have the same flag"),
+        error
+            .to_string()
+            .contains("all cores must have the same flag"),
         "{error}"
     );
 }
@@ -299,7 +303,10 @@ copy()
     build(&passes).expect("the second pass uses the memory of the first");
     let outside = format!("{source}segment {{\n    y[:] = store big[..1024]\n}}\n");
     let error = build(&outside).expect_err("a name of the group");
-    assert!(error.contains("no value has the name big"), "{error}");
+    assert!(
+        error.to_string().contains("no value has the name big"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -354,7 +361,10 @@ fn a_vector_operand_can_have_one_element_for_each_row() {
     }
     for factor in ["..3, ..1", ":, ..2", "..2, :"] {
         let error = build(factor).expect_err(factor);
-        assert!(error.contains("an operand is"), "{factor}: {error}");
+        assert!(
+            error.to_string().contains("an operand is"),
+            "{factor}: {error}"
+        );
     }
 }
 
@@ -371,7 +381,7 @@ fn a_lookup_gives_four_weights_for_each_code() {
     build("128, 512", "128, 2048").expect("one row for all codes");
     build("256, 512", "256, 2048").expect("more codes than one row can have");
     let error = build("128, 512", "128, 1024").expect_err("two weights for each code");
-    assert!(error.contains("the target is"), "{error}");
+    assert!(error.to_string().contains("the target is"), "{error}");
 }
 
 #[test]
@@ -386,7 +396,10 @@ fn a_sum_gives_one_value_for_each_row() {
     build("..2", "2, 1").expect("two rows");
     build(":", "4, 1").expect("four rows");
     let error = build("0", "1, 1").expect_err("one row");
-    assert!(error.contains("needs two rows or more"), "{error}");
+    assert!(
+        error.to_string().contains("needs two rows or more"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -424,9 +437,12 @@ fn program_bytes_divides_the_ocm_between_microcode_and_tensors() {
         0x83c00
     );
     let error = build("16", "64", 800).expect_err("no space for the microcode");
-    assert!(error.contains("program_bytes sets the size"), "{error}");
+    assert!(
+        error.to_string().contains("program_bytes sets the size"),
+        "{error}"
+    );
     let error = build("4 << 20", "4096, 512", 8).expect_err("no space for the tensor");
-    assert!(error.contains("bytes of OCM"), "{error}");
+    assert!(error.to_string().contains("bytes of OCM"), "{error}");
 }
 
 #[test]
@@ -444,11 +460,20 @@ fn a_kernel_that_is_too_large_stops_early() {
         let source = Source::parse(&source).expect("a source");
         source.module(&[]).expect_err("a kernel that is too large")
     };
-    assert_eq!(error(1 << 12, 16), "sync register overflow");
+    let overflow = Error::TooLarge("sync register overflow".into());
+    assert_eq!(error(1 << 12, 16), overflow);
     let large = error(1, 1 << 13);
-    assert!(large.contains("program_bytes sets the size"), "{large}");
+    assert!(
+        matches!(&large, Error::TooLarge(text) if text.contains("program_bytes sets the size")),
+        "{large}"
+    );
     let fits = error((1 << 12) - 1, 16);
-    assert!(fits.contains("nothing"), "{fits}");
+    assert!(fits.to_string().contains("nothing"), "{fits}");
+    let wide = "kernel k\noutput y bf16[64]\nsegment {\n buffer a bf16[1 << 26]\n}";
+    let wide = Source::parse(wide).expect("a source");
+    let block = Source::resident("all", &[&wide]).expect("a source");
+    let found = block.module(&[]).expect_err("a command that is too large");
+    assert!(matches!(found, Error::TooLarge(_)), "{found}");
 }
 
 #[test]
@@ -523,7 +548,7 @@ fn a_tensor_can_have_more_than_4_gb() {
         ("1 << 31, 1 << 31", "..1, ..64", "less than 2^64"),
     ] {
         let error = build(shape, part).map(|_| ()).expect_err(reason);
-        assert!(error.contains(reason), "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
     }
 }
 

@@ -6,6 +6,7 @@ use super::resident::{Bound, Commands, Selected, FILES};
 use super::value::{dense, Place, Slice, Value};
 use crate::asm::{Argument, ChipAddress, ElementType, Module};
 use crate::compile::channel::link;
+use crate::compile::error::{Error, Result};
 use crate::compile::fused::{exchange, shared_regions};
 use crate::compile::kernel::{Kernel, Repeat, TensorId, OCM_END, OCM_START};
 use crate::compile::matmul::Placed;
@@ -13,8 +14,6 @@ use crate::compile::schedule::{schedule, EarlyCheck};
 use crate::isa::EuId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-
-type Result<T> = std::result::Result<T, String>;
 
 /// A constant of the kernel in DRAM.
 #[derive(Clone, Debug)]
@@ -60,7 +59,7 @@ type Files = HashMap<String, Vec<Stmt>>;
 fn include(
     files: &mut Files,
     statements: &[Stmt],
-    read: &dyn Fn(&str) -> Result<String>,
+    read: &dyn Fn(&str) -> std::result::Result<String, String>,
 ) -> Result<()> {
     for statement in statements {
         let (name, is_kernel) = match &statement.kind {
@@ -136,7 +135,10 @@ impl Source {
     }
 
     /// Parse a kernel. `read` gives the text of each file that the kernel includes or runs.
-    pub fn with_files(source: &str, read: &dyn Fn(&str) -> Result<String>) -> Result<Self> {
+    pub fn with_files(
+        source: &str,
+        read: &dyn Fn(&str) -> std::result::Result<String, String>,
+    ) -> Result<Self> {
         let (name, statements) = parse(source, true)?;
         let mut files = fixed_files()?;
         include(&mut files, &statements, read)?;
@@ -169,7 +171,7 @@ impl Source {
                 continue;
             };
             if kernel.files.len() > FILES.len() {
-                return Err(format!("{name} uses other files"));
+                return Err(format!("{name} uses other files").into());
             }
             cores = cores.max(kernel.header(&[])?.cores.unwrap_or(1));
             files.insert(name.clone(), kernel.statements.clone());
@@ -211,7 +213,7 @@ impl Source {
     /// The commands that the host can send, for a kernel with a resident block.
     pub fn commands(&self, definitions: &[&str]) -> Result<Commands> {
         let commands = self.header(definitions)?.commands;
-        commands.ok_or_else(|| format!("the kernel {} has no resident block", self.name))
+        Ok(commands.ok_or_else(|| format!("the kernel {} has no resident block", self.name))?)
     }
 
     /// Compile the kernel. Each definition replaces the default value of a parameter.
@@ -310,10 +312,10 @@ fn parse_definitions(texts: &[&str]) -> Result<HashMap<String, Value>> {
             }
             (_, Ok(value), _) => Value::Int(value),
             (_, _, Ok(value)) => Value::Float(value),
-            _ => return Err(bad()),
+            _ => return Err(bad().into()),
         };
         if out.insert(name.to_string(), value).is_some() {
-            return Err(format!("{name} is defined more than once"));
+            return Err(format!("{name} is defined more than once").into());
         }
     }
     Ok(out)
@@ -330,7 +332,7 @@ pub(super) struct Machine<'a> {
     pub kernel: Kernel,
     check: EarlyCheck,
     /// The error of a kernel that is too large. It is not about one line.
-    refused: Option<String>,
+    refused: Option<Error>,
     /// Names, from the outermost block to the innermost block.
     pub scopes: Vec<HashMap<String, Value>>,
     in_segment: bool,
@@ -376,7 +378,7 @@ fn number(value: &Value) -> Result<f64> {
     match value {
         Value::Int(value) => Ok(*value as f64),
         Value::Float(value) => Ok(f64::from(*value)),
-        _ => Err(format!("expected a number, not {}", value.kind())),
+        _ => Err(format!("expected a number, not {}", value.kind()).into()),
     }
 }
 
@@ -388,7 +390,7 @@ fn number_text(value: &Value) -> Result<String> {
             let texts: Vec<String> = values.iter().map(f32::to_string).collect();
             Ok(format!("[{}]", texts.join(", ")))
         }
-        _ => Err(format!("expected a number, not {}", value.kind())),
+        _ => Err(format!("expected a number, not {}", value.kind()).into()),
     }
 }
 
@@ -402,7 +404,7 @@ fn binary(operator: &str, left: Value, right: Value) -> Result<Value> {
         "-" => a - b,
         "*" => a * b,
         "/" => a / b,
-        _ => return Err(format!("{operator} needs integers")),
+        _ => return Err(format!("{operator} needs integers").into()),
     };
     Ok(Value::Float(value))
 }
@@ -424,14 +426,14 @@ fn binary_int(operator: &str, a: i64, b: i64) -> Result<i64> {
         ">=" => Some(i64::from(a >= b)),
         "&&" => Some(i64::from(a != 0 && b != 0)),
         "||" => Some(i64::from(a != 0 || b != 0)),
-        _ => return Err(format!("unknown operator {operator}")),
+        _ => return Err(format!("unknown operator {operator}").into()),
     };
-    value.ok_or_else(|| format!("{a} {operator} {b} is too large"))
+    Ok(value.ok_or_else(|| format!("{a} {operator} {b} is too large"))?)
 }
 
 fn square_root(value: f64) -> Result<Value> {
     if value < 0.0 {
-        return Err(format!("no square root of {value}"));
+        return Err(format!("no square root of {value}").into());
     }
     Ok(Value::Float(value.sqrt() as f32))
 }
@@ -444,10 +446,7 @@ fn call(name: &str, arguments: &[i64]) -> Result<i64> {
             let up = binary_int("+", *a, b - 1)?;
             binary_int("/", up, *b)
         }
-        _ => Err(format!(
-            "no function {name} has {} arguments",
-            arguments.len()
-        )),
+        _ => Err(format!("no function {name} has {} arguments", arguments.len()).into()),
     }
 }
 
@@ -505,7 +504,7 @@ impl<'a> Machine<'a> {
     pub fn check_definitions(&self) -> Result<()> {
         for name in self.definitions.keys() {
             if self.header.params.iter().all(|p| p.name != *name) {
-                return Err(format!("the kernel has no parameter {name}"));
+                return Err(format!("the kernel has no parameter {name}").into());
             }
         }
         Ok(())
@@ -525,7 +524,7 @@ impl<'a> Machine<'a> {
         // Only a tensor can have a new value.
         let same_kind = new_tensor && replaces.as_ref().is_some_and(is_tensor);
         if builtin.contains(&name) || (replaces.is_some() && !same_kind) {
-            return Err(format!("the name {name} is in use"));
+            return Err(format!("the name {name} is in use").into());
         }
         Ok(())
     }
@@ -546,12 +545,13 @@ impl<'a> Machine<'a> {
 
     pub fn block(&mut self, statements: &[Stmt]) -> Result<()> {
         for statement in statements {
-            self.statement(&statement.kind).map_err(|e| {
-                // The innermost statement gives the line.
-                match e.starts_with("line ") {
-                    true => e,
-                    false => format!("line {}: {e}", statement.line),
-                }
+            let result = self.statement(&statement.kind);
+            // The innermost statement gives the line.
+            result.map_err(|e| {
+                e.map(|text| match text.starts_with("line ") {
+                    true => text,
+                    false => format!("line {}: {text}", statement.line),
+                })
             })?;
         }
         Ok(())
@@ -623,14 +623,14 @@ impl<'a> Machine<'a> {
                 self.define(name, value, self.innermost())
             }
             StmtKind::Assert(test, text) => match self.eval(test)?.int()? {
-                0 => Err(text.clone()),
+                0 => Err(text.as_str().into()),
                 _ => Ok(()),
             },
             StmtKind::Cores(count) => {
                 let count = self.eval(count)?.size()?;
                 // The container format is known for these two only.
                 if count != 1 && count != 4 {
-                    return Err(format!("{count} cores are not supported: use 1 or 4"));
+                    return Err(format!("{count} cores are not supported: use 1 or 4").into());
                 }
                 self.header.cores = Some(count);
                 Ok(())
@@ -678,7 +678,8 @@ impl<'a> Machine<'a> {
             }
             StmtKind::Include(name) => {
                 let files = self.files;
-                self.block(&files[name]).map_err(|e| format!("{name}: {e}"))
+                self.block(&files[name])
+                    .map_err(|e| e.map(|e| format!("{name}: {e}")))
             }
             StmtKind::Resident(body) => self.resident(body),
             StmtKind::Command {
@@ -696,7 +697,7 @@ impl<'a> Machine<'a> {
             StmtKind::When { word, body } => match self.module {
                 None => Ok(()),
                 Some(_) => self.when(
-                    |machine| machine.eval(word)?.tensor(),
+                    |machine| Ok(machine.eval(word)?.tensor()?),
                     |machine| machine.block(body),
                 ),
             },
@@ -766,7 +767,7 @@ impl<'a> Machine<'a> {
             } => {
                 let group = (operands.clone(), body.clone());
                 match self.groups.insert(name.clone(), group) {
-                    Some(_) => Err(format!("the name {name} is in use")),
+                    Some(_) => Err(format!("the name {name} is in use").into()),
                     None => Ok(()),
                 }
             }
@@ -779,7 +780,7 @@ impl<'a> Machine<'a> {
         let group = self.groups.get(name).cloned();
         let (names, body) = group.ok_or_else(|| format!("no group has the name {name}"))?;
         if names.len() != operands.len() {
-            return Err(format!("{name} needs {} arguments", names.len()));
+            return Err(format!("{name} needs {} arguments", names.len()).into());
         }
         let mut arguments = HashMap::new();
         for (name, operand) in names.into_iter().zip(operands) {
@@ -796,7 +797,7 @@ impl<'a> Machine<'a> {
         self.segment_scope = segment_scope;
         self.scopes.truncate(1);
         self.scopes.extend(outer);
-        result.map_err(|e| format!("{e}, in {name}"))
+        result.map_err(|e| e.map(|e| format!("{e}, in {name}")))
     }
 
     pub fn param(&mut self, name: &str, default: &Expr, domain: &Domain) -> Result<()> {
@@ -808,13 +809,13 @@ impl<'a> Machine<'a> {
                 Value::List(new.clone())
             }
             (Value::List(values), Some(_)) => {
-                return Err(format!("{name} must be a list of {} numbers", values.len()))
+                return Err(format!("{name} must be a list of {} numbers", values.len()).into())
             }
             (_, Some(value)) => Value::Int(value.int()?),
         };
         let wrong = |domain: &str| {
             let value = number_text(&value)?;
-            Err(format!("{name} = {value} is not valid: {name} is {domain}"))
+            Err(format!("{name} = {value} is not valid: {name} is {domain}").into())
         };
         let text = match domain {
             Domain::Any => "any number".into(),
@@ -937,14 +938,14 @@ impl<'a> Machine<'a> {
             .first_mut()
             .and_then(|scope| scope.get_mut(name));
         let Some(Value::Array(tensors)) = array else {
-            return Err(format!("the name {name} is in use"));
+            return Err(format!("the name {name} is in use").into());
         };
         let index = index as usize;
         if tensors.len() <= index {
             tensors.resize(index + 1, None);
         }
         match tensors[index].replace(slice) {
-            Some(_) => Err(format!("{name}[{index}] occurs more than once")),
+            Some(_) => Err(format!("{name}[{index}] occurs more than once").into()),
             None => Ok(()),
         }
     }
@@ -974,12 +975,12 @@ impl<'a> Machine<'a> {
     /// The value of a setting of the full kernel.
     fn switch(&mut self, name: &str, value: &Expr) -> Result<bool> {
         if self.bound.is_some() {
-            return Err(format!("a command cannot set {name}"));
+            return Err(format!("a command cannot set {name}").into());
         }
         match self.eval(value)?.int()? {
             0 => Ok(false),
             1 => Ok(true),
-            other => Err(format!("{name} has the value {other}: use 0 or 1")),
+            other => Err(format!("{name} has the value {other}: use 0 or 1").into()),
         }
     }
 
@@ -1037,7 +1038,7 @@ impl<'a> Machine<'a> {
             return Err(text.into());
         }
         word.ocm()?;
-        word.address()
+        Ok(word.address()?)
     }
 
     /// Run segments only if a 32-bit element is not 0.
@@ -1077,7 +1078,7 @@ impl<'a> Machine<'a> {
         }
         let times = self.eval(times)?.size()?;
         if times == 0 || i32::try_from(times).is_err() {
-            return Err(format!("{times} is not a valid number of iterations"));
+            return Err(format!("{times} is not a valid number of iterations").into());
         }
         // If a core stops alone, the other cores wait for it without end.
         let flag = self.eval(flag)?.tensor()?;
@@ -1114,7 +1115,8 @@ impl<'a> Machine<'a> {
         if bits == 0 || !bits.is_multiple_of(8) {
             return Err("a tensor must have one full byte or more".into());
         }
-        let bytes = u32::try_from(bits / 8).map_err(|_| "the tensor is too large for OCM")?;
+        let bytes = u32::try_from(bits / 8)
+            .map_err(|_| Error::TooLarge("the tensor is too large for OCM".into()))?;
         let tensor = match keep {
             true => self.kernel.kept_tensor(bytes)?,
             false => self.kernel.tensor(bytes)?,
@@ -1128,7 +1130,7 @@ impl<'a> Machine<'a> {
     }
 
     fn shape(&mut self, shape: &Type) -> Result<Vec<u32>> {
-        let sizes = shape.shape.iter().map(|size| self.eval(size)?.size());
+        let sizes = shape.shape.iter().map(|size| Ok(self.eval(size)?.size()?));
         let sizes = sizes.collect::<Result<Vec<u32>>>()?;
         let all = [shape.element.bits()].into_iter().chain(sizes.clone());
         let bits = all.fold(Some(1), |bits: Option<u64>, n| bits?.checked_mul(n.into()));
@@ -1143,7 +1145,7 @@ impl<'a> Machine<'a> {
     pub fn operand(&mut self, value: &Expr) -> Result<Slice> {
         match value.kind {
             ExprKind::Job(_) => self.job_result(value, false),
-            _ => self.eval(value)?.tensor(),
+            _ => Ok(self.eval(value)?.tensor()?),
         }
     }
 
@@ -1178,7 +1180,7 @@ impl<'a> Machine<'a> {
                 }
                 _ => {
                     let value = self.find(name).cloned();
-                    value.ok_or_else(|| format!("no value has the name {name}"))
+                    Ok(value.ok_or_else(|| format!("no value has the name {name}"))?)
                 }
             },
             ExprKind::List(values) => {
@@ -1211,7 +1213,7 @@ impl<'a> Machine<'a> {
                 if let ("sqrt", [value]) = (name.as_str(), &values[..]) {
                     return square_root(number(value)?);
                 }
-                let values = values.iter().map(Value::int);
+                let values = values.iter().map(|value| Ok(value.int()?));
                 call(name, &values.collect::<Result<Vec<i64>>>()?).map(Value::Int)
             }
             ExprKind::Bytes(shape) => {
@@ -1257,9 +1259,9 @@ impl<'a> Machine<'a> {
                     return Ok(tensor);
                 }
                 let tensor = tensor.tensor()?;
-                tensor.reshape(shape.element, &sizes).map(Value::Tensor)
+                Ok(Value::Tensor(tensor.reshape(shape.element, &sizes)?))
             }
-            ExprKind::Job(job) => Err(format!("{} must be on its own line", job.op)),
+            ExprKind::Job(job) => Err(format!("{} must be on its own line", job.op).into()),
         }
     }
 
@@ -1285,10 +1287,10 @@ impl<'a> Machine<'a> {
                 let index = self.eval(index)?.size()?;
                 return self.signal_at(&name, count, index);
             }
-            other => return Err(format!("{} has no parts", other.kind())),
+            other => return Err(format!("{} has no parts", other.kind()).into()),
         };
         if items.len() > slice.dims.len() {
-            return Err(format!("the tensor has {} dimensions", slice.dims.len()));
+            return Err(format!("the tensor has {} dimensions", slice.dims.len()).into());
         }
         if matches!(slice.place, Place::Selected(_)) && !items.is_empty() {
             return Err("selected rows have no parts: use a part of the list".into());
@@ -1308,16 +1310,16 @@ impl<'a> Machine<'a> {
                 Value::Range(start, end) => (start, end),
                 Value::Tensor(order) if dims.is_empty() && selection.is_none() => {
                     let count = u32::try_from(order.elements())
-                        .map_err(|_| "the list is too large for OCM")?;
+                        .map_err(|_| Error::TooLarge("the list is too large for OCM".into()))?;
                     dims.push(super::value::Dim { count, ..*dim });
                     selection = Some((order, dim.count));
                     continue;
                 }
                 Value::Tensor(_) => return Err("a list must select the first dimension".into()),
-                other => return Err(format!("{} is not a position", other.kind())),
+                other => return Err(format!("{} is not a position", other.kind()).into()),
             };
             if start < 0 || start >= end || end > all {
-                return Err(format!("{start}..{end} is not in 0..{all}"));
+                return Err(format!("{start}..{end} is not in 0..{all}").into());
             }
             slice.start_bits += start as u64 * dim.stride_bits;
             if let Value::Range(..) = position {
@@ -1343,9 +1345,8 @@ impl<'a> Machine<'a> {
             let index = self.eval(index)?.int()?;
             let full_name = format!("{name}{index}");
             let unit = units.iter().find(|u| u.name() == full_name);
-            return unit
-                .copied()
-                .ok_or_else(|| format!("{name}[{index}] cannot run this job"));
+            let missing = || format!("{name}[{index}] cannot run this job");
+            return Ok(*unit.ok_or_else(missing)?);
         }
         let turn = self.turns.entry(kind).or_insert(0);
         let unit = crate::compile::matmul::pick(units, *turn);

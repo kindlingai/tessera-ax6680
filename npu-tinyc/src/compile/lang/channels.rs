@@ -6,12 +6,11 @@ use super::run::Machine;
 use super::value::{same_sizes, Place, Slice, Value};
 use crate::asm::ChipAddress;
 use crate::compile::channel::{ChannelBuilder, Lines, Memory};
+use crate::compile::error::Result;
 use crate::compile::fused::exchange_registers;
 use crate::compile::kernel::Handshake;
 use crate::link::CHANNELS;
 use std::collections::{BTreeMap, BTreeSet};
-
-type Result<T> = std::result::Result<T, String>;
 
 /// The channels of a kernel.
 #[derive(Default)]
@@ -54,9 +53,9 @@ impl Channels {
     /// All commands of a kernel are for one chip.
     pub fn agree(&mut self, chip: Option<u8>) -> Result<()> {
         match (self.chip, chip) {
-            (Some(first), Some(other)) if first != other => Err(format!(
-                "chip {other}, but another command has chip {first}"
-            )),
+            (Some(first), Some(other)) if first != other => {
+                Err(format!("chip {other}, but another command has chip {first}").into())
+            }
             (first, other) => {
                 self.chip = first.or(other);
                 Ok(())
@@ -118,7 +117,7 @@ pub(super) fn shared_registers(cores: u32, channels: u8, resident: bool) -> u32 
 
 fn chip_number(value: &Value) -> Result<u8> {
     let number = value.int()?;
-    u8::try_from(number).map_err(|_| format!("{number} is not the number of a chip"))
+    Ok(u8::try_from(number).map_err(|_| format!("{number} is not the number of a chip"))?)
 }
 
 impl Machine<'_> {
@@ -145,7 +144,7 @@ impl Machine<'_> {
     /// One signal of an array.
     pub fn signal_at(&self, name: &str, count: u32, index: u32) -> Result<Value> {
         if index >= count {
-            return Err(format!("no signal {index} in an array of {count}"));
+            return Err(format!("no signal {index} in an array of {count}").into());
         }
         Ok(Value::Signal(ChipAddress {
             name: format!("{name}{index}"),
@@ -176,14 +175,14 @@ impl Machine<'_> {
                 let place = Place::OnChip(argument, chip);
                 Ok(Value::Tensor(Slice { place, ..slice }))
             }
-            other => Err(format!("{} cannot be on another chip", other.kind())),
+            other => Err(format!("{} cannot be on another chip", other.kind()).into()),
         }
     }
 
     pub fn channel(&mut self, id: &Expr, body: &[Stmt]) -> Result<()> {
         let id = self.eval(id)?.size()?;
         if id as usize >= CHANNELS {
-            return Err(format!("C2C has {CHANNELS} channels, not channel {id}"));
+            return Err(format!("C2C has {CHANNELS} channels, not channel {id}").into());
         }
         if self.whens > 0 || self.kernel.repeat().is_some() {
             return Err("a channel must not be in a when or after a repeat".into());
@@ -199,7 +198,7 @@ impl Machine<'_> {
                 *current = (segments, BTreeSet::new());
             }
             if !current.1.insert(id) {
-                return Err(format!("channel {id} has a block here already"));
+                return Err(format!("channel {id} has a block here already").into());
             }
             self.kernel.run_channel(Handshake {
                 start: Some(register(cores, id, false, core)),
@@ -315,12 +314,11 @@ impl Machine<'_> {
             ("link.copy", [from]) => builder.copy(from, &to),
             ("link.add", [first, second]) => match target.element.whole() {
                 Some(element) => builder.add(element, first, second, &to),
-                None => Err(format!("link.add cannot use {}", target.element.name())),
+                None => Err(format!("link.add cannot use {}", target.element.name()).into()),
             },
-            (op, _) => Err(format!(
-                "a channel has no job {op} with {} operands",
-                lines.len()
-            )),
+            (op, _) => {
+                Err(format!("a channel has no job {op} with {} operands", lines.len()).into())
+            }
         }
     }
 

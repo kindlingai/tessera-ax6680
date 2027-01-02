@@ -601,6 +601,6 @@ fn incorrect_channels_give_the_reason() {
         let source = format!("kernel k\ninput x bf16[2, 64]\ninput y s32[8]\nchip 0\nsignal s\n{lines}\n");
         let error = Source::parse(&source).and_then(|s| s.module(&[]));
         let error = error.expect_err(lines);
-        assert!(error.contains(reason), "{lines}: {error}");
+        assert!(error.to_string().contains(reason), "{lines}: {error}");
     }
 }

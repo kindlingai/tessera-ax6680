@@ -1,6 +1,7 @@
 //! Turns jobs into instruction streams, and streams into dispatcher programs.
 
 use super::ahead::{Ahead, Exit};
+use super::error::{Error, Result};
 use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, FunctionJob, Handshake, Job, Kernel, LookupJob,
     Pass, Read, Repeat, SelectedRows, TensorId, VectorJob, View, When, Write, POINTER_BYTES,
@@ -84,18 +85,19 @@ struct Scheduler {
 }
 
 /// Each unit counts its completed OCM writes in its own sync register.
-fn sync_reg(eu: u8) -> Result<u16, String> {
+fn sync_reg(eu: u8) -> Result<u16> {
     match eu {
         1..=4 => Ok(2 + u16::from(eu)),
         5..=8 => Ok(2 * u16::from(eu) - 1),
         9..=10 => Ok(u16::from(eu) - 2),
         11..=14 => Ok(u16::from(eu) + 6),
-        _ => Err(format!("unit {eu} has no sync register")),
+        _ => Err(format!("unit {eu} has no sync register").into()),
     }
 }
 
-fn next_count(count: u16) -> Result<u16, String> {
-    Ok(count.checked_add(1).ok_or("sync register overflow")?)
+fn next_count(count: u16) -> Result<u16> {
+    let too_many = || Error::TooLarge("sync register overflow".into());
+    count.checked_add(1).ok_or_else(too_many)
 }
 
 fn new_streams() -> [Stream; SLOTS] {
@@ -115,12 +117,7 @@ impl Scheduler {
         &mut self.unit(eu).streams[slot]
     }
 
-    fn wait_for_all(
-        &mut self,
-        eu: EuId,
-        slot: usize,
-        jobs: BTreeMap<u8, u16>,
-    ) -> Result<(), String> {
+    fn wait_for_all(&mut self, eu: EuId, slot: usize, jobs: BTreeMap<u8, u16>) -> Result<()> {
         for (unit, count) in jobs {
             self.stream(eu, slot).wait_for(sync_reg(unit)?, count);
         }
@@ -128,29 +125,29 @@ impl Scheduler {
     }
 
     /// The writes that complete a tensor, by unit.
-    fn writers(&mut self, tensor: TensorId) -> Result<BTreeMap<u8, u16>, String> {
+    fn writers(&mut self, tensor: TensorId) -> Result<BTreeMap<u8, u16>> {
         let writers = self.uses.entry(tensor).or_default().writers.clone();
         if writers.is_empty() && !self.alone {
-            return Err(format!("{tensor:?} is read before a job writes it"));
+            return Err(format!("{tensor:?} is read before a job writes it").into());
         }
         Ok(writers)
     }
 
     /// Make a stream wait for all writes to a tensor.
-    fn await_tensor(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<(), String> {
+    fn await_tensor(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<()> {
         let writers = self.writers(tensor)?;
         self.wait_for_all(eu, slot, writers)
     }
 
     /// Before a write. The first write after a read starts new data. Each write of new data
     /// waits for the jobs that read the old data, and for writes of other units to the same bytes.
-    fn await_earlier(&mut self, eu: EuId, slot: usize, write: &Write) -> Result<(), String> {
+    fn await_earlier(&mut self, eu: EuId, slot: usize, write: &Write) -> Result<()> {
         let tensor = write.tensor;
         let uses = self.uses.entry(tensor).or_default();
         if uses.fixed {
-            return Err(format!(
-                "{tensor:?} has an address, so a job cannot write it again"
-            ));
+            return Err(
+                format!("{tensor:?} has an address, so a job cannot write it again").into(),
+            );
         }
         for (sdma, before) in std::mem::take(&mut uses.sdma_reads) {
             let sdma = EuId::from_index(sdma)?;
@@ -173,7 +170,7 @@ impl Scheduler {
         self.wait_for_all(eu, slot, earlier)
     }
 
-    fn post(&mut self, eu: EuId, slot: usize) -> Result<u16, String> {
+    fn post(&mut self, eu: EuId, slot: usize) -> Result<u16> {
         let unit = self.unit(eu);
         let count = next_count(unit.writes_done)?;
         unit.writes_done = count;
@@ -183,7 +180,7 @@ impl Scheduler {
 
     /// The first count of an SDMA unit after `before`. Its target stream does the jobs in turn,
     /// so a count in this stream is also correct for a job that writes DRAM.
-    fn count_after(&mut self, eu: EuId, before: u16) -> Result<u16, String> {
+    fn count_after(&mut self, eu: EuId, before: u16) -> Result<u16> {
         if self.unit(eu).writes_done == before {
             let count = self.post(eu, SDMA_TARGET)?;
             self.stream(eu, SDMA_TARGET)
@@ -192,7 +189,7 @@ impl Scheduler {
         Ok(before + 1)
     }
 
-    fn post_write(&mut self, eu: EuId, slot: usize, write: &Write) -> Result<u16, String> {
+    fn post_write(&mut self, eu: EuId, slot: usize, write: &Write) -> Result<u16> {
         let count = self.post_signal(eu, slot, write.tensor)?;
         let uses = self.uses.entry(write.tensor).or_default();
         uses.written.push((eu as u8, count, write.view.clone()));
@@ -200,7 +197,7 @@ impl Scheduler {
     }
 
     /// Complete a tensor that has no data, or data that other jobs cannot write.
-    fn post_signal(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<u16, String> {
+    fn post_signal(&mut self, eu: EuId, slot: usize, tensor: TensorId) -> Result<u16> {
         let count = self.post(eu, slot)?;
         let uses = self.uses.entry(tensor).or_default();
         uses.writers.insert(eu as u8, count);
@@ -223,9 +220,9 @@ impl Scheduler {
         uses.sdma_reads.insert(eu as u8, before);
     }
 
-    fn read(&mut self, eu: EuId, slot: usize, read: &Read) -> Result<(), String> {
+    fn read(&mut self, eu: EuId, slot: usize, read: &Read) -> Result<()> {
         self.await_tensor(eu, slot, read.tensor)?;
-        self.stream(eu, slot).ocm_transfer(&read.view)
+        Ok(self.stream(eu, slot).ocm_transfer(&read.view)?)
     }
 
     fn dram(
@@ -234,7 +231,7 @@ impl Scheduler {
         at: &DramAddress,
         offset: Option<TensorId>,
         view: &View,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         if let Some(offset) = offset {
             self.await_tensor(eu, slot, offset)?;
             self.fix(offset);
@@ -244,7 +241,7 @@ impl Scheduler {
             self.sdma_read(eu, start);
         }
         self.dram_bytes = self.dram_bytes.saturating_add(view.bytes());
-        self.stream(eu, slot).dram_transfer(at, view)
+        Ok(self.stream(eu, slot).dram_transfer(at, view)?)
     }
 
     /// Make the core stream of an SDMA unit wait for the offset of the rows, and for `after`.
@@ -255,7 +252,7 @@ impl Scheduler {
         eu: EuId,
         rows: &SelectedRows,
         after: Option<TensorId>,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         self.dram_bytes = self.dram_bytes.saturating_add(rows.bytes());
         let mut waits = Vec::new();
         let start = rows.base.start.map(|(tensor, _)| tensor);
@@ -286,7 +283,7 @@ impl Scheduler {
         }
         self.stream(eu, SDMA_OCM_SOURCE).ocm_transfer(&word)?;
         sdma_core(self.stream(eu, SDMA_CORE), FROM_OCM, &word, &word)?;
-        self.stream(eu, SDMA_TARGET).system_ocm_transfer(&word)
+        Ok(self.stream(eu, SDMA_TARGET).system_ocm_transfer(&word)?)
     }
 
     /// Show that loads before this segment gave the data of these tensors. No stream must wait.
@@ -299,7 +296,7 @@ impl Scheduler {
         }
     }
 
-    fn job(&mut self, eu: EuId, job: &Job) -> Result<(), String> {
+    fn job(&mut self, eu: EuId, job: &Job) -> Result<()> {
         match job {
             Job::Load {
                 from,
@@ -361,7 +358,9 @@ impl Scheduler {
             Job::Conv(conv) => self.conv(eu, conv),
             Job::Lookup(lookup) => {
                 let reads = [(TENG_INPUT, &lookup.table), (TENG_INPUT, &lookup.codes)];
-                self.teng(eu, &reads, &lookup.output, |core| lookup_core(core, lookup))
+                self.teng(eu, &reads, &lookup.output, |core| {
+                    Ok(lookup_core(core, lookup)?)
+                })
             }
             Job::Vector(vector) => self.vector(eu, vector),
             Job::Function(function) => self.function(eu, function),
@@ -379,7 +378,7 @@ impl Scheduler {
         }
     }
 
-    fn conv(&mut self, eu: EuId, conv: &ConvJob) -> Result<(), String> {
+    fn conv(&mut self, eu: EuId, conv: &ConvJob) -> Result<()> {
         let mut reads = vec![
             (CONV_INPUT, &conv.input),
             (CONV_WEIGHTS, &conv.weights),
@@ -422,8 +421,8 @@ impl Scheduler {
         eu: EuId,
         reads: &[(usize, &Read)],
         output: &Write,
-        core: impl FnOnce(&mut Stream) -> Result<(), String>,
-    ) -> Result<(), String> {
+        core: impl FnOnce(&mut Stream) -> std::result::Result<(), String>,
+    ) -> Result<()> {
         for (port, read) in reads {
             self.read(eu, *port, read)?;
         }
@@ -437,7 +436,7 @@ impl Scheduler {
         Ok(())
     }
 
-    fn vector(&mut self, eu: EuId, job: &VectorJob) -> Result<(), String> {
+    fn vector(&mut self, eu: EuId, job: &VectorJob) -> Result<()> {
         let mut reads = Vec::new();
         for (port, read) in job.op.ports().iter().zip(&job.inputs) {
             reads.push((TENG_INPUT + port, &read.1));
@@ -445,7 +444,7 @@ impl Scheduler {
         self.teng(eu, &reads, &job.output.1, |core| vector_core(core, job))
     }
 
-    fn function(&mut self, eu: EuId, job: &FunctionJob) -> Result<(), String> {
+    fn function(&mut self, eu: EuId, job: &FunctionJob) -> Result<()> {
         let mut reads = vec![(TENG_INPUT, &job.table)];
         reads.extend(
             job.inputs()
@@ -457,7 +456,7 @@ impl Scheduler {
 }
 
 impl Scheduler {
-    fn arrange(&mut self, eu: EuId, job: &ArrangeJob) -> Result<(), String> {
+    fn arrange(&mut self, eu: EuId, job: &ArrangeJob) -> Result<()> {
         self.read(eu, DAU_INPUT, &job.input)?;
         arrange_core(self.stream(eu, DAU_CORE), job)?;
         self.await_earlier(eu, DAU_OUTPUT, &job.output)?;
@@ -487,7 +486,7 @@ mod dau {
     use std::ops::Range;
 }
 
-fn arrange_core(stream: &mut Stream, job: &ArrangeJob) -> Result<(), String> {
+fn arrange_core(stream: &mut Stream, job: &ArrangeJob) -> Result<()> {
     let data = job.input.view.lines() * job.input.view.line_bytes;
     for addr in dau::UNUSED {
         stream.set(addr, 0);
@@ -499,7 +498,7 @@ fn arrange_core(stream: &mut Stream, job: &ArrangeJob) -> Result<(), String> {
                 ElementType::FP32 => &[0x1b1, 0x1a0],
                 // Both exchange units of 2 bytes.
                 ElementType::FP8_E4M3 | ElementType::BF16 => &[0x1c7, 0x1b3, 0x1a1, 0x190],
-                other => return Err(format!("a transpose of {other:?} is not known")),
+                other => return Err(format!("a transpose of {other:?} is not known").into()),
             };
             for index in 0..dau::SWAPS {
                 let swap = swaps.get(index).map_or(0, |&swap| swap);
@@ -534,13 +533,14 @@ const FROM_DRAM: u32 = 2;
 const GATHER: u32 = 0x20;
 const SCATTER: u32 = 0x40;
 
-fn sdma_core(stream: &mut Stream, source: u32, from: &View, to: &View) -> Result<(), String> {
+fn sdma_core(stream: &mut Stream, source: u32, from: &View, to: &View) -> Result<()> {
     if from.beats() != to.beats() {
         return Err(format!(
             "a copy reads {} beats but writes {}",
             from.beats(),
             to.beats()
-        ));
+        )
+        .into());
     }
     let beats = from.beats() - 1;
     let from_dram = source == FROM_DRAM;
@@ -586,7 +586,7 @@ mod lookup {
 }
 
 /// Load the table, then replace each byte of the codes with its entry.
-fn lookup_core(stream: &mut Stream, job: &LookupJob) -> Result<(), String> {
+fn lookup_core(stream: &mut Stream, job: &LookupJob) -> Result<()> {
     const TABLE_BYTES: u32 = lookup::TABLE_ENTRIES * lookup::ENTRY_BYTES;
     let codes = &job.codes.view;
     let output = &job.output.view;
@@ -864,7 +864,7 @@ fn overlap(a: &Range<u32>, b: &Range<u32>) -> bool {
 
 /// Give the segments the same two addresses: one for the IO microcode, and one for the compute
 /// microcode. The second one is higher than `PROGRAMS_START` if a segment has more IO microcode.
-fn place_at_start(segments: &mut [Segment], range: Range<u32>) -> Result<(), String> {
+fn place_at_start(segments: &mut [Segment], range: Range<u32>) -> Result<()> {
     let most = |codes: fn(&Segment) -> &Vec<Code>| {
         let sizes = segments.iter().flat_map(codes).map(code_bytes);
         sizes.fold(0, u32::max)
@@ -885,15 +885,15 @@ fn place_at_start(segments: &mut [Segment], range: Range<u32>) -> Result<(), Str
     Ok(())
 }
 
-fn no_place([io, compute]: [u32; 2], range: &Range<u32>) -> String {
-    format!(
+fn no_place([io, compute]: [u32; 2], range: &Range<u32>) -> Error {
+    Error::TooLarge(format!(
         "a segment has {io} bytes of io microcode, and one has {compute} bytes of compute \
          microcode, but they have the OCM range {range:#x?}. program_bytes sets the size"
-    )
+    ))
 }
 
 /// The microcode of a segment must fit when no other segment is in OCM.
-fn check_size(segment: &Segment, range: &Range<u32>) -> Result<(), String> {
+fn check_size(segment: &Segment, range: &Range<u32>) -> Result<()> {
     if segment_bytes(segment) <= range.end - range.start {
         return Ok(());
     }
@@ -911,7 +911,7 @@ fn place_in_turn(
     segments: &mut [Segment],
     range: Range<u32>,
     next: &[Vec<usize>],
-) -> Result<Vec<Vec<usize>>, String> {
+) -> Result<Vec<Vec<usize>>> {
     for segment in &*segments {
         check_size(segment, &range)?;
     }
@@ -1638,7 +1638,7 @@ impl Segment {
 }
 
 /// The streams of one unit that have instructions.
-fn unit_streams(eu: EuId, streams: &[Stream], label: &str) -> Result<Vec<StreamCode>, String> {
+fn unit_streams(eu: EuId, streams: &[Stream], label: &str) -> Result<Vec<StreamCode>> {
     let names = UnitKind::of(eu)?.streams();
     let mut out = Vec::new();
     for ((slot, stream), (name, _)) in streams.iter().enumerate().zip(names) {
@@ -1656,7 +1656,7 @@ fn unit_streams(eu: EuId, streams: &[Stream], label: &str) -> Result<Vec<StreamC
 
 /// The streams of loads that wait for no other job. They change no sync register, because the
 /// jobs of the segment in which they run use these registers.
-fn free_loads(loads: &[(EuId, Job)], label: &str) -> Result<Vec<StreamCode>, String> {
+fn free_loads(loads: &[(EuId, Job)], label: &str) -> Result<Vec<StreamCode>> {
     let mut units: BTreeMap<u8, [Stream; SLOTS]> = BTreeMap::new();
     for (eu, job) in loads {
         let Job::Load {
@@ -1678,7 +1678,7 @@ fn free_loads(loads: &[(EuId, Job)], label: &str) -> Result<Vec<StreamCode>, Str
 }
 
 impl AheadCode {
-    fn new(ahead: &Ahead, near: &[(EuId, Job)], name: &str) -> Result<Self, String> {
+    fn new(ahead: &Ahead, near: &[(EuId, Job)], name: &str) -> Result<Self> {
         let table = std::slice::from_ref(&ahead.table);
         let mut streams = free_loads(table, &format!("{name}.table"))?;
         let far = streams.len();
@@ -1719,7 +1719,7 @@ fn place_all(segments: &mut [Segment], range: Range<u32>) -> bool {
 
 impl Scheduler {
     /// Take the streams of the SDMA units. The stores after them have other streams.
-    fn end_loads(&mut self, index: usize) -> Result<Vec<StreamCode>, String> {
+    fn end_loads(&mut self, index: usize) -> Result<Vec<StreamCode>> {
         let mut out = Vec::new();
         for (&eu, unit) in &mut self.units {
             let eu = EuId::from_index(eu)?;
@@ -1740,7 +1740,7 @@ impl Scheduler {
         loads: Vec<StreamCode>,
         ahead: Option<AheadCode>,
         far: Vec<AheadCode>,
-    ) -> Result<Segment, String> {
+    ) -> Result<Segment> {
         let mut compute = Vec::new();
         let stores = loads.len();
         let mut io = loads;
@@ -1783,7 +1783,7 @@ pub struct EarlyCheck {
 
 impl EarlyCheck {
     /// Check the last segment of the kernel, which can have more jobs than at the last call.
-    pub fn add_segment(&mut self, module: &Module, kernel: &Kernel) -> Result<(), String> {
+    pub fn add_segment(&mut self, module: &Module, kernel: &Kernel) -> Result<()> {
         let segments = kernel.segments();
         let jobs = segments.last().ok_or("no segment")?;
         let start = match self.counted {
@@ -1815,7 +1815,7 @@ impl EarlyCheck {
 }
 
 /// The number of jobs before the stores at the end of a segment.
-fn jobs_before_stores(jobs: &[(EuId, Job)]) -> Result<usize, String> {
+fn jobs_before_stores(jobs: &[(EuId, Job)]) -> Result<usize> {
     let mut count = 0;
     for (at, (eu, job)) in jobs.iter().enumerate() {
         let is_store = matches!(job, Job::Store { .. } | Job::Scatter { .. });
@@ -1850,7 +1850,7 @@ fn next_segments(kernel: &Kernel) -> Vec<Option<usize>> {
 }
 
 /// Schedule the jobs of a kernel on one core.
-pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
+pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core> {
     /// The runtime sets this dispatcher register to the base of the shared sync registers.
     const SHARED_SYNC_GPR: u8 = 3;
     let code_range = code_range(module, kernel);
@@ -1898,14 +1898,14 @@ pub fn schedule(module: &Module, kernel: &Kernel) -> Result<Core, String> {
         let near = loads.map(|l| AheadCode::new(l, &l.loads, &format!("ahead{index}")));
         let far = far.iter();
         let far = far.map(|key| AheadCode::new(&ahead[key], &[], &format!("far{index}.{key}")));
-        let (near, far) = (near.transpose()?, far.collect::<Result<_, _>>()?);
+        let (near, far) = (near.transpose()?, far.collect::<Result<_>>()?);
         segments.push(scheduler.end_segment(index, kernel.stored(), first, near, far)?);
         if ahead.contains_key(&index) {
             scheduler.dram_bytes = dram_bytes;
         }
         let done = scheduler.units.iter();
         let done = done.map(|(&eu, unit)| Ok((sync_reg(eu)?, unit.writes_done)));
-        counts.push(done.collect::<Result<_, String>>()?);
+        counts.push(done.collect::<Result<_>>()?);
     }
     let late = kernel.late_copy();
     let copies_again = kernel.repeat().is_some() && !(late && segments.len() == 1);

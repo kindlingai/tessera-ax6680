@@ -166,11 +166,11 @@ fn incorrect_tables_are_errors() {
         ("table=[1, x]".into(), "is not <name>=<number>"),
     ] {
         let found = build(PRODUCT, &table).expect_err(error);
-        assert!(found.contains(error), "{found}");
+        assert!(found.to_string().contains(error), "{found}");
     }
     let text = PRODUCT.replace("conv.g16", "conv.nvfp4");
     let found = build(&text, &long("0")).expect_err("a format with fixed values");
-    assert!(found.contains("does not use a list"), "{found}");
+    assert!(found.to_string().contains("does not use a list"), "{found}");
 }
 
 /// Each product has weights of 1 and one activation in each row, so the results are scales.
@@ -252,7 +252,7 @@ fn products_that_the_units_cannot_calculate_are_errors() {
             .replace(", table)", ")");
         let source = Source::parse(&product).expect("a source");
         let found = source.module(&[]).map(|_| ()).expect_err(format);
-        assert!(found.contains(error), "{found}");
+        assert!(found.to_string().contains(error), "{found}");
     }
 }
 

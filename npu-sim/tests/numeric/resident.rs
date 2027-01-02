@@ -3,7 +3,7 @@ use crate::simulator::{bf16, Simulator};
 use npu_sim::exec::ADDRESS_UNIT;
 use npu_sim::timing::{simulate, Costs};
 use npu_tinyc::asm::{pointer_names, print, write_axmodel, Module, StreamCode, PARAMS};
-use npu_tinyc::compile::{Commands, Source};
+use npu_tinyc::compile::{Commands, Error, Source};
 use npu_tinyc::isa::{Decoded, Inst};
 use npu_tinyc::regs::system_dma;
 use std::collections::HashSet;
@@ -42,7 +42,7 @@ for g in 0..groups {
 }
 ";
 
-fn parse(source: &str) -> Result<Source, String> {
+fn parse(source: &str) -> Result<Source, Error> {
     Source::with_files(source, &|name| match name {
         "double.mxk" => Ok(DOUBLE.into()),
         _ => Err(format!("no file has the name {name}")),
@@ -195,17 +195,17 @@ fn incorrect_blocks_give_the_reason() {
         assert!(RESIDENT.contains(from), "{from}");
         let source = parse(&RESIDENT.replacen(from, to, 1)).expect(to);
         let found = source.module(&[]).map(|_| ()).expect_err(to);
-        assert!(found.contains(error), "{to}: {found}");
+        assert!(found.to_string().contains(error), "{to}: {found}");
     }
     let found = Source::parse(DOUBLE)
         .and_then(|s| s.module(&[]))
         .map(|_| ());
     let found = found.expect_err("flags");
-    assert!(found.contains("can have flags"), "{found}");
+    assert!(found.to_string().contains("can have flags"), "{found}");
     let ahead = ["command_ahead=64", "early_copy=0"];
     let found = parse(RESIDENT).and_then(|s| s.module(&ahead)).map(|_| ());
     let found = found.expect_err("two settings");
-    assert!(found.contains("needs command_merge"), "{found}");
+    assert!(found.to_string().contains("needs command_merge"), "{found}");
     assert!(
         Source::parse(RESIDENT).is_err(),
         "a kernel without its files"
