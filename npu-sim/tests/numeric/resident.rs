@@ -336,6 +336,28 @@ segment until pass[2] {
 ";
 
 #[test]
+fn a_list_has_the_early_bytes_of_each_command() {
+    let kernel = Source::parse(SUBTRACT).expect("a source");
+    let block = Source::resident("k", &[&kernel; 4]).expect("a source");
+    let labels = |setting: &str| -> HashSet<String> {
+        let module = block.module(&[setting]).expect("a module");
+        let codes = module.cores.into_iter().flat_map(|core| core.code);
+        let labels = codes.flat_map(|code| code.streams).map(|s| s.label);
+        labels.filter(|label| label.contains(".near")).collect()
+    };
+    let all = labels("command_ahead=1024");
+    assert_eq!(labels("command_ahead=[0, 1024, 1024, 1024]"), all);
+    let parts = [
+        labels("command_ahead=[0, 1024, 0, 0]"),
+        labels("command_ahead=[0, 0, 1024, 0]"),
+        labels("command_ahead=[0, 0, 0, 1024]"),
+    ];
+    assert!(parts.iter().all(|part| !part.is_empty()));
+    assert!(parts[0].is_disjoint(&parts[1]) && parts[1].is_disjoint(&parts[2]));
+    assert!(block.module(&["command_ahead=[0, 0.5, 0, 0]"]).is_err());
+}
+
+#[test]
 fn each_choice_of_commands_gives_the_data_of_the_commands_in_turn() {
     let one_core = SUBTRACT.replace("n_cores = 4", "n_cores = 1");
     let gap = |text: &str, rows: u32| text.replace("gap = 0", &format!("gap = {rows}"));
@@ -378,7 +400,7 @@ fn check_choices(texts: [&str; 4], far: bool) {
     let block = Source::resident("k", &kernels.each_ref()).expect("a source");
     let mut all = HashSet::new();
     // The loads before a command are complete, in part, or not there.
-    let choices: [&[&str]; 8] = [
+    let choices: [&[&str]; 9] = [
         &[],
         &["command_merge=0"],
         &["early_copy=0"],
@@ -387,6 +409,7 @@ fn check_choices(texts: [&str; 4], far: bool) {
         &["command_ahead=512"],
         &["command_ahead=512", "command_far=512"],
         &["command_ahead=65536", "command_far=[0, 0, 256, 1024]"],
+        &["command_ahead=[0, 1024, 256, 1536]"],
     ];
     for settings in choices {
         let definitions = [&["command_chain=1"], settings].concat();

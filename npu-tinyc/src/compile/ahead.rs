@@ -65,8 +65,8 @@ impl BlockPart {
 /// The most bytes that each unit loads for a command before it starts.
 #[derive(Clone, Debug)]
 pub struct AheadLimits {
-    /// In the command before.
-    pub near: u32,
+    /// In the command before, for each part of the block.
+    pub near: Vec<u32>,
     /// In the command before that one, for each part of the block.
     pub far: Vec<u32>,
     /// At a stop, for each of the two commands after it.
@@ -212,7 +212,7 @@ impl Kernel {
                 };
                 early = Ahead::take(jobs, next, &busy, most).map(|taken| (host, taken));
             }
-            let most = if before.is_stop() { 0 } else { limits.near };
+            let most = if before.is_stop() { 0 } else { limits.near[at] };
             let busy = self.footprint(first - 1..first);
             let Some((host, (mut ahead, rest))) = early else {
                 let taken = Ahead::take(jobs, next, &busy, most);

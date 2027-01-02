@@ -332,8 +332,9 @@ impl Machine<'_> {
         let early = u32::from(!self.kernel.late_copy());
         let early = self.block_param("early_copy", early, 0..=1)? > 0;
         self.kernel.set_late_copy(!early);
-        let most_ahead = self.block_param("command_ahead", 0, 0..=OCM_END)?;
-        if most_ahead > 0 && !(merge && early) {
+        let near = self.bytes_of_commands("command_ahead", count)?;
+        let has_near = near.iter().any(|&bytes| bytes > 0);
+        if has_near && !(merge && early) {
             return Err("command_ahead needs command_merge = 1 and early_copy = 1".into());
         }
         let most_stop = self.block_param("stop_ahead", 0, 0..=OCM_END)?;
@@ -341,8 +342,8 @@ impl Machine<'_> {
             let needs = "command_chain = 1, command_merge = 1 and early_copy = 1";
             return Err(format!("stop_ahead needs {needs}"));
         }
-        let far = self.far_bytes(count)?;
-        if most_ahead == 0 && far.iter().any(|&bytes| bytes > 0) {
+        let far = self.bytes_of_commands("command_far", count)?;
+        if !has_near && far.iter().any(|&bytes| bytes > 0) {
             return Err("command_far needs command_ahead".into());
         }
         let commands = match self.commands {
@@ -386,7 +387,7 @@ impl Machine<'_> {
             let mut tables = Vec::new();
             for (at, command) in commands.commands.iter().enumerate() {
                 let after_stop = (at.saturating_sub(2)..at).any(is_stop);
-                let has_loads = most_ahead > 0 || (most_stop > 0 && after_stop);
+                let has_loads = has_near || (most_stop > 0 && after_stop);
                 tables.push(match has_loads && !is_stop(at) {
                     true => Some(self.allocate(S32, &[command.rows, 2], true)?),
                     false => None,
@@ -423,7 +424,7 @@ impl Machine<'_> {
                 }
             }
             let limits = AheadLimits {
-                near: most_ahead,
+                near,
                 far,
                 stop: most_stop,
             };
@@ -541,11 +542,10 @@ impl Machine<'_> {
         })
     }
 
-    /// The value of `command_far` for each command: one number for all, or a list.
-    fn far_bytes(&mut self, count: u32) -> Result<Vec<u32>> {
-        const NAME: &str = "command_far";
-        if !matches!(self.definitions.get(NAME), Some(Value::List(_))) {
-            let bytes = self.block_param(NAME, 0, 0..=OCM_END)?;
+    /// A number of bytes for each command: one number for all, or a list.
+    fn bytes_of_commands(&mut self, name: &str, count: u32) -> Result<Vec<u32>> {
+        if !matches!(self.definitions.get(name), Some(Value::List(_))) {
+            let bytes = self.block_param(name, 0, 0..=OCM_END)?;
             return Ok(vec![bytes; count as usize]);
         }
         let zero = Expr {
@@ -554,15 +554,15 @@ impl Machine<'_> {
         let zeros = Expr {
             kind: ExprKind::List(vec![zero; count as usize]),
         };
-        self.param(NAME, &zeros, &Domain::Any)?;
-        let Some(Value::List(values)) = self.find(NAME) else {
-            return Err(format!("{NAME} is not a list"));
+        self.param(name, &zeros, &Domain::Any)?;
+        let Some(Value::List(values)) = self.find(name) else {
+            return Err(format!("{name} is not a list"));
         };
         let most = OCM_END as f32;
         let is_size = |value: &f32| value.fract() == 0.0 && (0.0..=most).contains(value);
         if !values.iter().all(is_size) {
             return Err(format!(
-                "{NAME} has a number that is not from 0 to {OCM_END}"
+                "{name} has a number that is not from 0 to {OCM_END}"
             ));
         }
         Ok(values.iter().map(|&value| value as u32).collect())
