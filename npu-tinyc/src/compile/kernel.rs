@@ -1,6 +1,7 @@
 //! Tensors, jobs and OCM allocation of a kernel for one core.
 
 use super::ahead::{Ahead, Exit};
+use super::error::{Error, Result};
 use super::function::Function;
 use super::matmul::{FloatType, Format};
 use crate::asm::ElementType;
@@ -487,11 +488,11 @@ pub struct Kept {
     high: u32,
 }
 
-fn programs_end(bytes: u32) -> Result<u32, String> {
+fn programs_end(bytes: u32) -> Result<u32> {
     const STEP: u32 = 1 << 10;
     let most = SMALL_START - PROGRAMS_START;
     if bytes == 0 || bytes > most {
-        return Err(format!("program_bytes must be from 1 to {most}"));
+        return Err(format!("program_bytes must be from 1 to {most}").into());
     }
     Ok((PROGRAMS_START + bytes).next_multiple_of(STEP))
 }
@@ -527,7 +528,7 @@ impl Kernel {
 
     /// Set the size of the OCM for the compute microcode of one segment. The tensors have the OCM
     /// after it.
-    pub fn set_program_bytes(&mut self, bytes: u32) -> Result<(), String> {
+    pub fn set_program_bytes(&mut self, bytes: u32) -> Result<()> {
         if self.tensors != 0 {
             return Err("program_bytes must be before all tensors".into());
         }
@@ -536,7 +537,7 @@ impl Kernel {
     }
 
     /// Check that a command has space for its compute microcode.
-    pub fn check_program_bytes(&self, bytes: u32) -> Result<(), String> {
+    pub fn check_program_bytes(&self, bytes: u32) -> Result<()> {
         if programs_end(bytes)? > self.start {
             return Err("program_bytes must be the same for all cores".into());
         }
@@ -706,13 +707,13 @@ impl Kernel {
         self.main().len() as u32 - self.main_used
     }
 
-    fn check_main(&self) -> Result<(), String> {
+    fn check_main(&self) -> Result<()> {
         let needed = self.main_used + self.kept.low + self.kept.high;
         let available = SMALL_START - self.start;
         if needed > available {
-            return Err(format!(
+            return Err(Error::TooLarge(format!(
                 "tensors need {needed} bytes of OCM, but {available} are available"
-            ));
+            )));
         }
         Ok(())
     }
@@ -727,7 +728,7 @@ impl Kernel {
     }
 
     /// A tensor that later segments can also use.
-    pub fn kept_tensor(&mut self, bytes: u32) -> Result<Tensor, String> {
+    pub fn kept_tensor(&mut self, bytes: u32) -> Result<Tensor> {
         let bytes = bytes.next_multiple_of(BEAT_BYTES);
         let side = match self.reversed {
             true => &mut self.kept.low,
@@ -744,7 +745,7 @@ impl Kernel {
         })
     }
 
-    pub fn tensor(&mut self, bytes: u32) -> Result<Tensor, String> {
+    pub fn tensor(&mut self, bytes: u32) -> Result<Tensor> {
         let bytes = bytes.next_multiple_of(BEAT_BYTES);
         let id = self.tensor_id();
         if self.small_used + bytes <= self.small_most {
@@ -774,12 +775,11 @@ impl Kernel {
         bytes: &[u32],
         count: u32,
         free: u32,
-    ) -> Result<Vec<Vec<Tensor>>, String> {
+    ) -> Result<Vec<Vec<Tensor>>> {
         let group: u32 = bytes.iter().map(|b| b.next_multiple_of(BEAT_BYTES)).sum();
         let mut groups = Vec::new();
         for _ in 0..count.min((free / group).max(1)) {
-            let tensors: Result<Vec<Tensor>, String> =
-                bytes.iter().map(|&b| self.tensor(b)).collect();
+            let tensors: Result<Vec<Tensor>> = bytes.iter().map(|&b| self.tensor(b)).collect();
             groups.push(tensors?);
         }
         Ok(groups)

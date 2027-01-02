@@ -303,8 +303,7 @@ fn assemble_core(core: &Core) -> Result<CoreCode, String> {
     Ok(CoreCode { words, programs })
 }
 
-/// The program at `at`. The reader of a file gives the fill before a program to that program, so
-/// it is here too.
+/// The program at `at`.
 fn module_program(layout: &Layout, at: usize) -> Result<ModuleProgram, String> {
     let statements = &layout.core.programs[at].statements;
     let mut insts = Vec::new();

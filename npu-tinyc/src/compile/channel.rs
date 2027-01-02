@@ -1,5 +1,6 @@
 //! Builds the program of one C2C channel from copies, sums and signals.
 
+use super::error::{Error, Result};
 use super::kernel::View;
 use crate::asm::{AddressHalf, Channel, ChipAddress, ElementType, Link, LinkStatement};
 use crate::link::{LinkInst, LinkSync};
@@ -56,18 +57,20 @@ pub struct Lines {
 }
 
 impl Lines {
-    pub fn new(at: Memory, view: &View) -> Result<Self, String> {
+    pub fn new(at: Memory, view: &View) -> Result<Self> {
         if view.loops.len() > LOOPS {
             return Err(format!(
                 "a transfer has {LOOPS} dimensions of lines, not {}",
                 view.loops.len()
-            ));
+            )
+            .into());
         }
         if view.line_bytes > MOST_LINE_BYTES {
             return Err(format!(
                 "a line of a transfer has {MOST_LINE_BYTES} bytes or less, not {}",
                 view.line_bytes
-            ));
+            )
+            .into());
         }
         let mut lines = Self {
             at,
@@ -147,7 +150,7 @@ impl ChannelBuilder {
     }
 
     /// The pair of registers that holds the address of a buffer or of a signal.
-    fn base(&mut self, memory: &Memory) -> Result<u8, String> {
+    fn base(&mut self, memory: &Memory) -> Result<u8> {
         let pair = match memory {
             Memory::Fixed(address) => {
                 let known = self.addresses.iter().position(|a| a == address);
@@ -173,7 +176,8 @@ impl ChannelBuilder {
             None => Some(usize::from(SYNC_BASE) / 2),
         };
         if available.is_none_or(|pairs| self.addresses.len() > pairs) {
-            return Err("the channel has no more registers for addresses".into());
+            let text = "the channel has no more registers for addresses";
+            return Err(Error::TooLarge(text.into()));
         }
         Ok(2 * pair as u8)
     }
@@ -182,7 +186,7 @@ impl ChannelBuilder {
         self.push(LinkInst::Ldi { addr, value });
     }
 
-    fn stream(&mut self, stream: Stream, lines: &Lines) -> Result<(), String> {
+    fn stream(&mut self, stream: Stream, lines: &Lines) -> Result<()> {
         let minus_one = |value: u32| value.checked_sub(1).ok_or("a C2C transfer has a size of 0");
         let gpr = self.base(&lines.at)?;
         let first = stream as u8;
@@ -217,7 +221,7 @@ impl ChannelBuilder {
     }
 
     /// Copy `source` to `target`. The data is in the target when this is complete.
-    pub fn copy(&mut self, source: &Lines, target: &Lines) -> Result<(), String> {
+    pub fn copy(&mut self, source: &Lines, target: &Lines) -> Result<()> {
         self.stream(Stream::Source, source)?;
         self.stream(Stream::Target, target)?;
         self.start(OP_COPY, PART_SOURCE | PART_TARGET);
@@ -231,11 +235,11 @@ impl ChannelBuilder {
         source: &Lines,
         addend: &Lines,
         target: &Lines,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let op = match element {
             ElementType::FP32 => 1,
             ElementType::BF16 => 2,
-            _ => return Err(format!("C2C cannot add {}", element.name())),
+            _ => return Err(format!("C2C cannot add {}", element.name()).into()),
         };
         self.stream(Stream::Source, source)?;
         self.stream(Stream::Addend, addend)?;
@@ -245,7 +249,7 @@ impl ChannelBuilder {
     }
 
     /// Wait for the writes to a memory. A read of a memory comes after the writes before it.
-    pub fn fence(&mut self, memory: &Memory) -> Result<(), String> {
+    pub fn fence(&mut self, memory: &Memory) -> Result<()> {
         let base = self.base(memory)?;
         self.push(LinkInst::Load {
             gpr: UNUSED,
@@ -258,7 +262,7 @@ impl ChannelBuilder {
 
     /// Start a loop that runs one time for each command. The program waits for the shared
     /// register `start`, and then reads from `command` if the loop continues after this time.
-    pub fn start_loop(&mut self, command: ChipAddress, start: u16) -> Result<(), String> {
+    pub fn start_loop(&mut self, command: ChipAddress, start: u16) -> Result<()> {
         let first = self.label();
         let end = self.label();
         let command = self.base(&Memory::Fixed(command))?;
@@ -281,7 +285,7 @@ impl ChannelBuilder {
     }
 
     /// End the loop. The program does not read the command after it sets the register `complete`.
-    pub fn end_loop(&mut self, complete: u16) -> Result<(), String> {
+    pub fn end_loop(&mut self, complete: u16) -> Result<()> {
         let commands = self.commands.as_ref().ok_or("the channel has no loop")?;
         let (start, end) = (commands.start, commands.end);
         self.shared(false, complete, 1);
@@ -299,7 +303,7 @@ impl ChannelBuilder {
     }
 
     /// Run the steps after `position` only if an element of the command is not 0.
-    pub fn run_if(&mut self, position: usize, word: u32) -> Result<(), String> {
+    pub fn run_if(&mut self, position: usize, word: u32) -> Result<()> {
         if position == self.steps.len() {
             return Ok(());
         }
@@ -319,7 +323,7 @@ impl ChannelBuilder {
 
     /// End a command that started at `position`. The address of its table is at the element
     /// `table` of the command.
-    pub fn end_command(&mut self, position: usize, table: u32) -> Result<(), String> {
+    pub fn end_command(&mut self, position: usize, table: u32) -> Result<()> {
         let commands = self.commands.as_mut().ok_or("the channel has no loop")?;
         let load = |gpr, base, offset| {
             Step::Inst(LinkInst::Load {
@@ -341,7 +345,7 @@ impl ChannelBuilder {
     }
 
     /// Set a signal of this chip or of another chip.
-    pub fn post(&mut self, signal: &ChipAddress, value: u16) -> Result<(), String> {
+    pub fn post(&mut self, signal: &ChipAddress, value: u16) -> Result<()> {
         let sync = LinkSync {
             wait: false,
             remote: signal.chip != self.chip,
@@ -354,9 +358,9 @@ impl ChannelBuilder {
     }
 
     /// Wait until a signal of this chip has the value or more.
-    pub fn wait(&mut self, signal: &ChipAddress, value: u16) -> Result<(), String> {
+    pub fn wait(&mut self, signal: &ChipAddress, value: u16) -> Result<()> {
         if signal.chip != self.chip {
-            return Err(format!("chip {} cannot wait for {signal:?}", self.chip));
+            return Err(format!("chip {} cannot wait for {signal:?}", self.chip).into());
         }
         let sync = LinkSync {
             wait: true,

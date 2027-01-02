@@ -4,6 +4,7 @@ use super::parse::{Element, Job as Call};
 use super::run::Machine;
 use super::value::{copy_views, whole_bytes, Place, RowsOf, Selection, Slice};
 use crate::asm::{ElementType, PARAMS};
+use crate::compile::error::Result;
 use crate::compile::function::{Function, TABLE_BYTES};
 use crate::compile::fused::pointers;
 use crate::compile::kernel::{
@@ -17,8 +18,6 @@ use crate::compile::matmul::{
 };
 use crate::compile::vector::function_table;
 use crate::{pack_lut_fp8_e4m3, DEFAULT_S4_LUT_FP8_E4M3};
-
-type Result<T> = std::result::Result<T, String>;
 
 pub(super) const S32: Element = Element::Whole(ElementType::S32);
 const U8: Element = Element::Whole(ElementType::U8);
@@ -47,7 +46,7 @@ pub(super) fn constant(function: &str, operands: &[f64]) -> Result<(Vec<u8>, Ele
         for &operand in operands {
             let word = operand as i32;
             if f64::from(word) != operand {
-                return Err(format!("{operand} is not an s32 value"));
+                return Err(format!("{operand} is not an s32 value").into());
             }
             data.extend(word.to_le_bytes());
         }
@@ -60,7 +59,7 @@ pub(super) fn constant(function: &str, operands: &[f64]) -> Result<(Vec<u8>, Ele
         ("teng.value", [value]) => {
             let bits = (value.to_bits() >> 16) as u16;
             if f32::from_bits(u32::from(bits) << 16) != *value {
-                return Err(format!("bf16 cannot hold {value}"));
+                return Err(format!("bf16 cannot hold {value}").into());
             }
             let beat = BEAT_BYTES as usize / size_of::<u16>();
             Ok((bits.to_le_bytes().repeat(beat), BF16, vec![1]))
@@ -80,10 +79,7 @@ pub(super) fn constant(function: &str, operands: &[f64]) -> Result<(Vec<u8>, Ele
             }
             Ok((MatMul::params(*scale), FP32, vec![2, JOB_OUTPUTS]))
         }
-        _ => Err(format!(
-            "no constant {function} has {} arguments",
-            operands.len()
-        )),
+        _ => Err(format!("no constant {function} has {} arguments", operands.len()).into()),
     }
 }
 
@@ -91,7 +87,7 @@ pub(super) fn constant(function: &str, operands: &[f64]) -> Result<(Vec<u8>, Ele
 fn square(size: f32, is_one: impl Fn(u32, u32) -> bool) -> Result<(Vec<u8>, Element, Vec<u32>)> {
     let columns = size as u32;
     if columns as f32 != size || columns == 0 || !columns.is_multiple_of(16) {
-        return Err(format!("{size} columns are not full beats of bf16"));
+        return Err(format!("{size} columns are not full beats of bf16").into());
     }
     let mut data = Vec::new();
     for row in 0..JOB_OUTPUTS {
@@ -122,7 +118,8 @@ fn expect_shape(name: &str, slice: &Slice, element: Element, shape: &[u32]) -> R
             slice.element.name(),
             slice.shape(),
             element.name()
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -134,7 +131,7 @@ fn join(op: &str) -> Result<Join> {
         Some("sub") => Ok(Join::Subtract),
         Some("min") => Ok(Join::Minimum),
         Some("max") => Ok(Join::Maximum),
-        _ => Err(format!("{op} does not join two values")),
+        _ => Err(format!("{op} does not join two values").into()),
     }
 }
 
@@ -143,7 +140,7 @@ fn curve(op: &str) -> Result<Function> {
     match op.split(['.', '_']).nth(1) {
         Some("silu") => Ok(Function::Silu),
         Some("sigmoid") => Ok(Function::Sigmoid),
-        _ => Err(format!("{op} is not a function between points")),
+        _ => Err(format!("{op} is not a function between points").into()),
     }
 }
 
@@ -227,7 +224,7 @@ impl Machine<'_> {
                     let target = target.ok_or("a product needs a target, such as y[..] = ...")?;
                     self.conv(call, kind, &operands, values, target)
                 }
-                None => Err(format!("no job {op} has {} operands", operands.len())),
+                None => Err(format!("no job {op} has {} operands", operands.len()).into()),
             },
         }
     }
@@ -459,9 +456,7 @@ impl Machine<'_> {
     ) -> Result<Slice> {
         let from = input.rows()?;
         if from.line_bytes >= BEAT_BYTES || !BEAT_BYTES.is_multiple_of(from.line_bytes) {
-            return Err(format!(
-                "only rows shorter than {BEAT_BYTES} bytes need a pack"
-            ));
+            return Err(format!("only rows shorter than {BEAT_BYTES} bytes need a pack").into());
         }
         let to = self.target(target, input.element, &input.shape(), keep)?;
         // The unit copies lines. The steps of the output address close the gaps.
@@ -491,7 +486,7 @@ impl Machine<'_> {
         let group = match input.element {
             FP32 => 128,
             FP8 => 16,
-            other => return Err(format!("a transpose of {} is not known", other.name())),
+            other => return Err(format!("a transpose of {} is not known", other.name()).into()),
         };
         let groups = TRANSPOSE_INPUTS / group;
         expect_shape("the input", input, input.element, &[JOB_OUTPUTS, groups])?;
@@ -537,7 +532,8 @@ impl Machine<'_> {
         if columns == 0 || !columns.is_multiple_of(BLOCK) {
             return Err(format!(
                 "a transpose of bf16 needs a multiple of {BLOCK} columns, not {columns}"
-            ));
+            )
+            .into());
         }
         expect_shape("the input", input, BF16, &[JOB_OUTPUTS, columns])?;
         let to = self.target(target, BF16, &[columns, JOB_OUTPUTS], keep)?;
@@ -594,7 +590,7 @@ impl Machine<'_> {
         keep: bool,
     ) -> Result<Slice> {
         if inputs.len() != op.ports().len() {
-            return Err(format!("{} needs {} operands", call.op, op.ports().len()));
+            return Err(format!("{} needs {} operands", call.op, op.ports().len()).into());
         }
         let largest = inputs.iter().max_by_key(|i| i.elements());
         let largest = target.as_ref().or(largest);
@@ -642,7 +638,7 @@ impl Machine<'_> {
         keep: bool,
     ) -> Result<Slice> {
         let [input] = inputs else {
-            return Err(format!("{} needs one operand", call.op));
+            return Err(format!("{} needs one operand", call.op).into());
         };
         let mut view = input.rows()?;
         let lines = view.lines();
@@ -651,7 +647,7 @@ impl Machine<'_> {
             count: view.line_bytes / BEAT_BYTES,
         };
         if view.loops.len() != 1 || beats.count == 0 {
-            return Err(format!("{} needs two rows or more of full beats", call.op));
+            return Err(format!("{} needs two rows or more of full beats", call.op).into());
         }
         view.line_bytes = BEAT_BYTES;
         view.loops.push(beats);
@@ -769,19 +765,13 @@ impl Machine<'_> {
             ("whole" | "first" | "middle", [input, weights, params]) => {
                 (input, weights, params, None)
             }
-            _ => {
-                return Err(format!(
-                    "no job {} has {} operands",
-                    call.op,
-                    operands.len()
-                ))
-            }
+            _ => return Err(format!("no job {} has {} operands", call.op, operands.len()).into()),
         };
         let [batch, inputs] = input.shape()[..] else {
             return Err("the input of a product must have the shape [rows, inputs]".into());
         };
         if batch > MAX_ROWS {
-            return Err(format!("a product can have {MAX_ROWS} rows or fewer"));
+            return Err(format!("a product can have {MAX_ROWS} rows or fewer").into());
         }
         let has_sums = matches!(position, "first" | "middle");
         let results = match target.element {
@@ -829,7 +819,8 @@ impl Machine<'_> {
         if !(least..=most).contains(&inputs) || !inputs.is_multiple_of(step) {
             return Err(format!(
                 "a product of this format has from {least} to {most} inputs, in steps of {step}"
-            ));
+            )
+            .into());
         }
         expect_shape("the input", input, input_type, &[batch, inputs])?;
         expect_shape("the weights", weights, weight_type, &[JOB_OUTPUTS, inputs])?;
@@ -839,7 +830,8 @@ impl Machine<'_> {
             return Err(format!(
                 "the scales have {} bytes, but this product needs {params_bytes}",
                 params_view.line_bytes
-            ));
+            )
+            .into());
         }
         let sums_view = |slice: &Slice| {
             let view = slice.line()?;
@@ -917,14 +909,14 @@ fn float(slice: &Slice) -> Result<FloatType> {
     match slice.element {
         BF16 => Ok(FloatType::Bf16),
         FP32 => Ok(FloatType::Fp32),
-        other => Err(format!("a vector job cannot use {}", other.name())),
+        other => Err(format!("a vector job cannot use {}", other.name()).into()),
     }
 }
 
 /// The table for the 16 values of the weights of a product, from the code -8 to the code 7.
 fn weight_values(op: &str, values: &[f32]) -> Result<[u32; 8]> {
     if !op.starts_with("conv.g") {
-        return Err(format!("{op} does not use a list of weight values"));
+        return Err(format!("{op} does not use a list of weight values").into());
     }
-    pack_lut_fp8_e4m3(values)
+    Ok(pack_lut_fp8_e4m3(values)?)
 }

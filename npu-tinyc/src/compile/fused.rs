@@ -1,6 +1,7 @@
 //! Joins matmuls in one kernel. Each stage is a segment of the kernel, so its microcode and its
 //! tensors replace those of the stage before it.
 
+use super::error::Result;
 use super::kernel::{Exchange, Job, Kernel, Tensor, TensorId, OCM_END, OCM_START};
 use super::matmul::{Input, MatMul, Places, SDMA_UNITS};
 use super::schedule::schedule;
@@ -64,12 +65,13 @@ pub(super) fn shared_regions(sync_registers: u32) -> Vec<SharedRegion> {
 }
 
 /// Add an argument. Stages that use the same argument must agree on its shape.
-fn add_argument(arguments: &mut Vec<Argument>, new: Argument) -> Result<(), String> {
+fn add_argument(arguments: &mut Vec<Argument>, new: Argument) -> Result<()> {
     match arguments.iter().find(|a| a.name == new.name) {
         Some(old) if *old != new => Err(format!(
             "stages use {} as {:?} and as {:?}",
             new.name, old.shape, new.shape
-        )),
+        )
+        .into()),
         Some(_) => Ok(()),
         None => {
             arguments.push(new);
@@ -79,7 +81,7 @@ fn add_argument(arguments: &mut Vec<Argument>, new: Argument) -> Result<(), Stri
 }
 
 impl Fused {
-    fn cores(&self) -> Result<u32, String> {
+    fn cores(&self) -> Result<u32> {
         let first = self.stages.first().ok_or("a kernel needs a stage")?;
         Ok(first.matmul.cores)
     }
@@ -89,7 +91,7 @@ impl Fused {
     }
 
     /// The module without code, and the start of the constants of each stage.
-    fn header(&self) -> Result<(Module, Vec<u32>), String> {
+    fn header(&self) -> Result<(Module, Vec<u32>)> {
         let cores = self.cores()?;
         let mut module = Module {
             name: self.name.clone(),
@@ -118,7 +120,8 @@ impl Fused {
                     return Err(format!(
                         "{} has the shape {:?}, but a stage reads {:?}",
                         stage.input, output.shape, input.shape
-                    ));
+                    )
+                    .into());
                 }
                 Some(_) => {}
                 None => add_argument(&mut module.inputs, input)?,
@@ -131,7 +134,8 @@ impl Fused {
                 return Err(format!(
                     "the scales of {} do not agree with its format",
                     stage.output
-                ));
+                )
+                .into());
             }
             if let Some(scales) = scales {
                 add_argument(&mut module.inputs, scales)?;
@@ -143,16 +147,17 @@ impl Fused {
                 return Err(format!(
                     "{} must be an output of the kernel, because other cores read it",
                     stage.output
-                ));
+                )
+                .into());
             }
             if !used && !stored {
-                return Err(format!("nothing uses {}", stage.output));
+                return Err(format!("nothing uses {}", stage.output).into());
             }
             if stored {
                 module.outputs.push(output.clone());
             }
             if produced.insert(&stage.output, output).is_some() {
-                return Err(format!("two stages write {}", stage.output));
+                return Err(format!("two stages write {}", stage.output).into());
             }
             let data = matmul.constants();
             let next = module.constants.len() as u32;
@@ -164,13 +169,13 @@ impl Fused {
         }
         for name in &self.outputs {
             if !produced.contains_key(name.as_str()) {
-                return Err(format!("no stage writes {name}"));
+                return Err(format!("no stage writes {name}").into());
             }
         }
         let mut names = HashSet::new();
         for name in pointer_names(&module) {
             if names.contains(&name) {
-                return Err(format!("the name {name} has two uses"));
+                return Err(format!("the name {name} has two uses").into());
             }
             names.insert(name);
         }
@@ -178,7 +183,7 @@ impl Fused {
     }
 
     /// The kernel as an assembly module.
-    pub fn module(&self) -> Result<Module, String> {
+    pub fn module(&self) -> Result<Module> {
         let (mut module, constants) = self.header()?;
         for core in 0..self.cores()? {
             let kernel = self.lower(&module, &constants, core)?;
@@ -188,7 +193,7 @@ impl Fused {
         Ok(module)
     }
 
-    fn lower(&self, module: &Module, constants: &[u32], core: u32) -> Result<Kernel, String> {
+    fn lower(&self, module: &Module, constants: &[u32], core: u32) -> Result<Kernel> {
         let cores = self.cores()?;
         let mut kernel = Kernel::default();
         let mut in_ocm: HashMap<&str, Tensor> = HashMap::new();
@@ -238,7 +243,8 @@ impl Fused {
                     return Err(format!(
                         "{} must be an output of the kernel, because its batch does not fit in OCM",
                         stage.output
-                    ));
+                    )
+                    .into());
                 }
                 let result = stage.matmul.lower(&mut kernel, &places, rows, core)?;
                 if used_after(&stage.input) {
@@ -261,12 +267,12 @@ impl Fused {
 }
 
 /// DRAM pointers of an argument or an output of the kernel.
-pub(super) fn pointers(module: &Module, name: &str) -> Result<ArgumentPointers, String> {
+pub(super) fn pointers(module: &Module, name: &str) -> Result<ArgumentPointers> {
     let mut arguments = module.inputs.iter().chain(&module.outputs);
     let argument = arguments
         .find(|a| a.name == name)
         .ok_or_else(|| format!("{name} is not in DRAM"))?;
-    module.argument_pointers(argument)
+    Ok(module.argument_pointers(argument)?)
 }
 
 /// Wait for the outputs of all cores. Returns the tensor that shows that the wait is complete.
@@ -276,7 +282,7 @@ pub(super) fn exchange(
     core: u32,
     cores: u32,
     count: u16,
-) -> Result<TensorId, String> {
+) -> Result<TensorId> {
     let register = |core| (core * SHARED_REGISTERS + EXCHANGE_REGISTER) as u16;
     let done = kernel.tensor_id();
     let others = (0..cores).filter(|&other| other != core);

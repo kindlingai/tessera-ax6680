@@ -1,6 +1,7 @@
 //! Lowers `out[batch, outputs] = a[batch, inputs] * w[outputs, inputs]` with 4-bit weights to
 //! the jobs of each core. The weights can be codes of a table.
 
+use super::error::{Error, Result};
 use super::fused::{Fused, Stage};
 use super::kernel::{
     Arrange, ArrangeJob, ConvJob, DramAddress, Job, Kernel, LookupJob, Loop, Pass, Read, Tensor,
@@ -434,13 +435,10 @@ struct PassScales {
 }
 
 impl MatMul {
-    pub(super) fn check(&self) -> Result<(), String> {
+    pub(super) fn check(&self) -> Result<()> {
         // The container format is known for these two only.
         if self.cores != 1 && self.cores != 4 {
-            return Err(format!(
-                "{} cores are not supported: use 1 or 4",
-                self.cores
-            ));
+            return Err(format!("{} cores are not supported: use 1 or 4", self.cores).into());
         }
         if self.format.line_inputs() != LINE_INPUTS {
             return Err("a matmul needs 4-bit weights".into());
@@ -451,16 +449,17 @@ impl MatMul {
         if self.has_scales() {
             let step = self.format.input_step();
             if self.inputs == 0 || !self.inputs.is_multiple_of(step) {
-                return Err(format!("inputs must be a multiple of {step}"));
+                return Err(format!("inputs must be a multiple of {step}").into());
             }
         } else if self.inputs < MIN_PASS_INPUTS || !self.inputs.is_multiple_of(LINE_INPUTS) {
             return Err(format!(
                 "inputs must be a multiple of {LINE_INPUTS}, and {MIN_PASS_INPUTS} or more"
-            ));
+            )
+            .into());
         }
         let step = TILE_OUTPUTS * self.cores;
         if self.outputs == 0 || !self.outputs.is_multiple_of(step) {
-            return Err(format!("outputs must be a multiple of {step}"));
+            return Err(format!("outputs must be a multiple of {step}").into());
         }
         if self.batch == 0 {
             return Err("batch must be 1 or more".into());
@@ -527,7 +526,7 @@ impl MatMul {
 
     /// The kernel as an assembly module with the inputs `a`, `w` and `scales`, and the output
     /// `out`. Only a format with group scales has the input `scales`.
-    pub fn module(&self) -> Result<Module, String> {
+    pub fn module(&self) -> Result<Module> {
         let stage = Stage {
             matmul: *self,
             input: "a".into(),
@@ -638,7 +637,7 @@ impl MatMul {
     }
 
     /// Divide the batch into parts that fit in `free` bytes of OCM together with the weights.
-    pub(super) fn row_tiles(&self, free: u32) -> Result<Vec<Rows>, String> {
+    pub(super) fn row_tiles(&self, free: u32) -> Result<Vec<Rows>> {
         let output_row = self.outputs / self.cores * self.output_bytes();
         let row = self.input_row_bytes() + output_row;
         let data = |rows: u32| {
@@ -656,9 +655,9 @@ impl MatMul {
         let used = constants + banks * bank;
         if used + data(smallest) > free {
             let needed = used + data(smallest);
-            return Err(format!(
+            return Err(Error::TooLarge(format!(
                 "a matmul needs {needed} bytes of OCM, but {free} are available"
-            ));
+            )));
         }
         let mut most = self.batch.min(MAX_ROWS);
         if used + data(most) > free {
@@ -682,7 +681,7 @@ impl MatMul {
         places: &Places,
         rows: Rows,
         core: u32,
-    ) -> Result<InOcm, String> {
+    ) -> Result<InOcm> {
         let batch = rows.count;
         let output_bytes = self.output_bytes();
         let input = match places.input {
@@ -890,7 +889,7 @@ impl MatMul {
 
     /// Tensors for the weights of `products`, or of as many as fit. Later products use them
     /// again.
-    fn banks(&self, kernel: &mut Kernel, products: u32) -> Result<Vec<Bank>, String> {
+    fn banks(&self, kernel: &mut Kernel, products: u32) -> Result<Vec<Bank>> {
         let free = kernel.free_bytes();
         let mut banks = Vec::new();
         for group in kernel.groups_that_fit(&self.bank_sizes(), products, free)? {
@@ -1022,7 +1021,7 @@ impl MatMul {
         rows: Rows,
         after: Option<TensorId>,
         keep: bool,
-    ) -> Result<Tensor, String> {
+    ) -> Result<Tensor> {
         let start = rows.first * self.input_row_bytes();
         let bytes = rows.count * self.input_row_bytes();
         let input = if keep {
@@ -1172,11 +1171,7 @@ pub(super) fn pick(units: &[EuId], index: u32) -> EuId {
 }
 
 /// Load the byte offset that the runtime supplies for an argument.
-pub(super) fn place(
-    kernel: &mut Kernel,
-    unit: EuId,
-    pointers: ArgumentPointers,
-) -> Result<Placed, String> {
+pub(super) fn place(kernel: &mut Kernel, unit: EuId, pointers: ArgumentPointers) -> Result<Placed> {
     const BYTES: u32 = 4;
     let offset = kernel.tensor(BYTES)?;
     let load = Job::Load {
@@ -1204,7 +1199,7 @@ pub(super) fn load_constant(
     pointer: Option<u32>,
     start: u32,
     data: &[u8],
-) -> Result<Read, String> {
+) -> Result<Read> {
     let pointer = pointer.ok_or("the kernel has no constants")?;
     let bytes = data.len() as u32;
     let tensor = kernel.tensor(bytes)?;

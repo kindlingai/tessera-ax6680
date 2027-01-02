@@ -84,7 +84,10 @@ segment {{
     }
     let error = Source::parse(&kernel(24)).and_then(|source| source.module(&[]));
     let error = error.map(|_| ()).expect_err("half a block");
-    assert!(error.contains("a multiple of 16 columns"), "{error}");
+    assert!(
+        error.to_string().contains("a multiple of 16 columns"),
+        "{error}"
+    );
 }
 
 /// A clear of a row, then a load of a part of it.

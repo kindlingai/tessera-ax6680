@@ -7,11 +7,10 @@ use super::run::{Header, Machine};
 use super::value::{Dim, Place, Slice, Value};
 use crate::asm::{Argument, ChipAddress};
 use crate::compile::ahead::{AheadLimits, BlockPart, CommandSegments};
+use crate::compile::error::Result;
 use crate::compile::kernel::{OCM_END, POINTER_BYTES, PROGRAM_BYTES};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
-
-type Result<T> = std::result::Result<T, String>;
 
 /// Statements that the compiler adds to a resident block.
 pub(super) const START: &str = "resident_start.mxk";
@@ -113,7 +112,7 @@ impl Bound {
         let mut address = self.table.clone();
         address.start_bits += row * address.dims[0].stride_bits;
         address.dims.remove(0);
-        address.pointer()
+        Ok(address.pointer()?)
     }
 
     /// The row of a tensor of the command.
@@ -202,10 +201,10 @@ impl Machine<'_> {
         for (parameter, value) in values {
             let value = self.eval(value)?;
             if !matches!(value, Value::Int(_) | Value::Float(_)) {
-                return Err(format!("{parameter} must be a number"));
+                return Err(format!("{parameter} must be a number").into());
             }
             if definitions.insert(parameter.clone(), value).is_some() {
-                return Err(format!("{parameter} is defined more than once"));
+                return Err(format!("{parameter} is defined more than once").into());
             }
         }
         let selected = self.selected.as_mut();
@@ -217,7 +216,7 @@ impl Machine<'_> {
             return Err("a stop must not be in a when".into());
         }
         if selected.iter().any(|s| s.name == name) {
-            return Err(format!("the name {name} is in use"));
+            return Err(format!("the name {name} is in use").into());
         }
         selected.push(Selected {
             name: name.into(),
@@ -276,7 +275,7 @@ impl Machine<'_> {
             .and_then(|()| match self.cores() {
                 own if own == cores => Ok(()),
                 1 if self.channels.chip.is_none() => Ok(()),
-                own => Err(format!("cores = {own}, but the block has {cores}")),
+                own => Err(format!("cores = {own}, but the block has {cores}").into()),
             });
 
         self.bound = None;
@@ -291,17 +290,18 @@ impl Machine<'_> {
         let other = selected.fixed.iter().find(|name| !is_input(name));
         result
             .and_then(|()| match other {
-                Some(name) => Err(format!("no input has the name {name}")),
+                Some(name) => Err(format!("no input has the name {name}").into()),
                 None => Ok(()),
             })
             .and_then(|()| self.channels.agree(chip))
-            .map_err(|e| format!("command {}: {e}", selected.name))?;
+            .map_err(|e| e.map(|e| format!("command {}: {e}", selected.name)))?;
         Ok(header)
     }
 
     fn fixed_block(&mut self, file: &str) -> Result<()> {
         let files = self.files;
-        self.block(&files[file]).map_err(|e| format!("{file}: {e}"))
+        self.block(&files[file])
+            .map_err(|e| e.map(|e| format!("{file}: {e}")))
     }
 
     pub fn resident(&mut self, body: &[Stmt]) -> Result<()> {
@@ -340,7 +340,7 @@ impl Machine<'_> {
         let most_stop = self.block_param("stop_ahead", 0, 0..=OCM_END)?;
         if most_stop > 0 && !(chain && merge && early) {
             let needs = "command_chain = 1, command_merge = 1 and early_copy = 1";
-            return Err(format!("stop_ahead needs {needs}"));
+            return Err(format!("stop_ahead needs {needs}").into());
         }
         let far = self.bytes_of_commands("command_far", count)?;
         if !has_near && far.iter().any(|&bytes| bytes > 0) {
@@ -441,7 +441,7 @@ impl Machine<'_> {
         let at = |value: u32| Expr {
             kind: ExprKind::Int(value.into()),
         };
-        self.index(words, &[Item::At(at(word))])?.tensor()
+        Ok(self.index(words, &[Item::At(at(word))])?.tensor()?)
     }
 
     fn when_word(&mut self, word: u32, run: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
@@ -556,14 +556,12 @@ impl Machine<'_> {
         };
         self.param(name, &zeros, &Domain::Any)?;
         let Some(Value::List(values)) = self.find(name) else {
-            return Err(format!("{name} is not a list"));
+            return Err(format!("{name} is not a list").into());
         };
         let most = OCM_END as f32;
         let is_size = |value: &f32| value.fract() == 0.0 && (0.0..=most).contains(value);
         if !values.iter().all(is_size) {
-            return Err(format!(
-                "{name} has a number that is not from 0 to {OCM_END}"
-            ));
+            return Err(format!("{name} has a number that is not from 0 to {OCM_END}").into());
         }
         Ok(values.iter().map(|&value| value as u32).collect())
     }
@@ -583,6 +581,8 @@ impl Machine<'_> {
         };
         self.param(name, &int(value), &domain)?;
         let given = self.find(name).cloned();
-        given.ok_or(format!("no value has the name {name}"))?.size()
+        Ok(given
+            .ok_or(format!("no value has the name {name}"))?
+            .size()?)
     }
 }
